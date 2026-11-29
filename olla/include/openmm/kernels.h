@@ -35,6 +35,7 @@
 #include "openmm/BrownianIntegrator.h"
 #include "openmm/CMAPTorsionForce.h"
 #include "openmm/CMMotionRemover.h"
+#include "openmm/ConstantPHForce.h"
 #include "openmm/ConstantPotentialForce.h"
 #include "openmm/CustomAngleForce.h"
 #include "openmm/CustomBondForce.h"
@@ -742,6 +743,117 @@ public:
      * @param[out] charges  a vector to populate with particle charges
      */
     virtual void getCharges(ContextImpl& context, std::vector<double>& charges) = 0;
+};
+
+/**
+ * This kernel is invoked by ConstantPHForce to evaluate lambda-space forces and energies
+ * and to advance lambda coordinates during constant-pH molecular dynamics.
+ */
+class CalcConstantPHForceKernel : public KernelImpl {
+public:
+    static std::string Name() {
+        return "CalcConstantPHForce";
+    }
+    CalcConstantPHForceKernel(std::string name, const Platform& platform) : KernelImpl(name, platform) {
+    }
+    /**
+     * Initialize the kernel.
+     *
+     * @param system     the System this kernel will be applied to
+     * @param force      the ConstantPHForce this kernel will be used for
+     */
+    virtual void initialize(const System& system, const ConstantPHForce& force) = 0;
+    /**
+     * Execute the kernel to compute lambda-space forces and/or energies.
+     *
+     * @param context        the context in which to execute this kernel
+     * @param includeForces  true if forces should be calculated
+     * @param includeEnergy  true if the energy should be calculated
+     * @return the lambda-space potential energy contribution (V_MM + V_pH + V_dwp)
+     */
+    virtual double execute(ContextImpl& context, bool includeForces, bool includeEnergy) = 0;
+    /**
+     * Advance lambda coordinates and velocities at the end of an integration step
+     * and scatter updated atomic charges and 1-4 exceptions to NonbondedForce.
+     *
+     * @param context    the context in which to execute this kernel
+     */
+    virtual void postStepUpdate(ContextImpl& context) = 0;
+    /**
+     * Copy updated parameters from ConstantPHForce into the Context.
+     *
+     * @param context    the context to copy parameters to
+     * @param force      the ConstantPHForce to copy the parameters from
+     */
+    virtual void copyParametersToContext(ContextImpl& context, const ConstantPHForce& force) = 0;
+    /**
+     * Get the current lambda coordinate values.
+     *
+     * @param context       the context to query
+     * @param[out] lambdas  a vector populated with the current lambda values
+     */
+    virtual void getLambdas(ContextImpl& context, std::vector<double>& lambdas) = 0;
+    /**
+     * Set the current lambda coordinate values and update dependent charges.
+     *
+     * @param context    the context to update
+     * @param lambdas    the new lambda values
+     */
+    virtual void setLambdas(ContextImpl& context, const std::vector<double>& lambdas) = 0;
+    /**
+     * Get the current lambda coordinate velocities.
+     *
+     * @param context          the context to query
+     * @param[out] velocities  a vector populated with the current lambda velocities
+     */
+    virtual void getLambdaVelocities(ContextImpl& context, std::vector<double>& velocities) = 0;
+    /**
+     * Set the current lambda coordinate velocities.
+     *
+     * @param context       the context to update
+     * @param velocities    the new lambda velocities
+     */
+    virtual void setLambdaVelocities(ContextImpl& context, const std::vector<double>& velocities) = 0;
+    /**
+     * Get the total dV/dlambda for each lambda coordinate.
+     *
+     * @param context    the context to query
+     * @param[out] dvdl  a vector populated with total dV/dlambda values
+     */
+    virtual void getDvdl(ContextImpl& context, std::vector<double>& dvdl) = 0;
+    /**
+     * Get the decomposed dV/dlambda components for each lambda coordinate.
+     *
+     * @param context        the context to query
+     * @param[out] dvdlElec  the electrostatic contribution
+     * @param[out] dvdlMM    the calibration polynomial contribution
+     * @param[out] dvdlPH    the pH chemical potential contribution
+     * @param[out] dvdlDwp   the double-well barrier contribution
+     */
+    virtual void getDvdlComponents(ContextImpl& context,
+                                   std::vector<double>& dvdlElec,
+                                   std::vector<double>& dvdlMM,
+                                   std::vector<double>& dvdlPH,
+                                   std::vector<double>& dvdlDwp) = 0;
+    /**
+     * Get the lambda-space potential energy components.
+     *
+     * @param context         the context to query
+     * @param[out] energyMM   total calibration polynomial potential energy
+     * @param[out] energyPH   total pH chemical potential energy
+     * @param[out] energyDwp  total double-well barrier potential energy
+     */
+    virtual void getLambdaPotentialEnergies(ContextImpl& context,
+                                            double& energyMM,
+                                            double& energyPH,
+                                            double& energyDwp) = 0;
+    /**
+     * Get the per-particle electrostatic potentials dV_elec/dq_i.
+     *
+     * @param context          the context to query
+     * @param[out] potentials  a vector populated with per-particle electrostatic potentials
+     */
+    virtual void getElectrostaticPotentials(ContextImpl& context, std::vector<double>& potentials) = 0;
 };
 
 

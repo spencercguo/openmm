@@ -90,5 +90,6 @@ void LangevinMiddleIntegrator::step(int steps) {
         context->updateContextState();
         context->calcForcesAndEnergy(true, false, getIntegrationForceGroups());
         kernel.getAs<IntegrateLangevinMiddleStepKernel>().execute(*context, *this);
+        context->postStepUpdate();
     }
 }

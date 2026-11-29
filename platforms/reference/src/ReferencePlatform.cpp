@@ -55,6 +55,7 @@ ReferencePlatform::ReferencePlatform() {
     registerKernelFactory(CalcCustomTorsionForceKernel::Name(), factory);
     registerKernelFactory(CalcNonbondedForceKernel::Name(), factory);
     registerKernelFactory(CalcConstantPotentialForceKernel::Name(), factory);
+    registerKernelFactory(CalcConstantPHForceKernel::Name(), factory);
     registerKernelFactory(CalcCustomNonbondedForceKernel::Name(), factory);
     registerKernelFactory(CalcGBSAOBCForceKernel::Name(), factory);
     registerKernelFactory(CalcCustomGBForceKernel::Name(), factory);
@@ -107,7 +108,8 @@ void ReferencePlatform::contextDestroyed(ContextImpl& context) const {
 }
 
 ReferencePlatform::PlatformData::PlatformData(const System& system, int numThreads) : time(0.0), stepCount(0),
-        numParticles(system.getNumParticles()), threads(numThreads) {
+        numParticles(system.getNumParticles()), threads(numThreads),
+        hasConstantPH(false), nonbondedComputedThisStep(false), constantPHComputedThisStep(false) {
     positions = new vector<Vec3>(numParticles);
     velocities = new vector<Vec3>(numParticles);
     forces = new vector<Vec3>(numParticles);

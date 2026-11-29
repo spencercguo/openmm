@@ -50,6 +50,7 @@
 #include "ReferenceCustomManyParticleIxn.h"
 #include "ReferenceCustomTorsionIxn.h"
 #include "ReferenceDPDDynamics.h"
+#include "ReferenceForce.h"
 #include "ReferenceGayBerneForce.h"
 #include "ReferenceHarmonicBondIxn.h"
 #include "ReferenceLangevinMiddleDynamics.h"
@@ -73,7 +74,9 @@
 #include "ReferenceVerletDynamics.h"
 #include "ReferenceVirtualSites.h"
 #include "openmm/CMMotionRemover.h"
+#include "openmm/ConstantPHForce.h"
 #include "openmm/Context.h"
+#include "openmm/NonbondedForce.h"
 #include "openmm/System.h"
 #include "openmm/internal/AndersenThermostatImpl.h"
 #include "openmm/internal/ContextImpl.h"
@@ -91,6 +94,7 @@
 #include "lepton/Operation.h"
 #include "lepton/Parser.h"
 #include "lepton/ParsedExpression.h"
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <limits>
@@ -183,6 +187,11 @@ void ReferenceCalcForcesAndEnergyKernel::beginComputation(ContextImpl& context, 
         savedForces = forceData;
     for (auto& param : context.getParameters())
         extractEnergyParameterDerivatives(context)[param.first] = 0;
+    ReferencePlatform::PlatformData* data = reinterpret_cast<ReferencePlatform::PlatformData*>(context.getPlatformData());
+    if (data->hasConstantPH) {
+        data->nonbondedComputedThisStep = false;
+        data->constantPHComputedThisStep = false;
+    }
 }
 
 double ReferenceCalcForcesAndEnergyKernel::finishComputation(ContextImpl& context, bool includeForces, bool includeEnergy, int groups, bool& valid) {
@@ -190,6 +199,9 @@ double ReferenceCalcForcesAndEnergyKernel::finishComputation(ContextImpl& contex
         extractForces(context) = savedForces; // Restore the forces so computing the energy doesn't overwrite the forces with incorrect values.
     else
         extractVirtualSites(context).distributeForces(context.getSystem(), extractPositions(context), extractForces(context), extractBoxVectors(context));
+    ReferencePlatform::PlatformData* data = reinterpret_cast<ReferencePlatform::PlatformData*>(context.getPlatformData());
+    if (data->hasConstantPH && data->finalizeConstantPHCallback)
+        data->finalizeConstantPHCallback(context);
     return 0.0;
 }
 
@@ -883,6 +895,25 @@ ReferenceCalcNonbondedForceKernel::~ReferenceCalcNonbondedForceKernel() {
 
 void ReferenceCalcNonbondedForceKernel::initialize(const System& system, const NonbondedForce& force) {
 
+    // Check if ConstantPHForce is present in the System.
+
+    const ConstantPHForce* cphForce = nullptr;
+    for (int i = 0; i < system.getNumForces(); i++) {
+        cphForce = dynamic_cast<const ConstantPHForce*>(&system.getForce(i));
+        if (cphForce != nullptr)
+            break;
+    }
+    map<pair<int, int>, double> scaled14ScaleMap;
+    if (cphForce != nullptr) {
+        for (int i = 0; i < cphForce->getNumScaled14Exceptions(); i++) {
+            int p1 = 0, p2 = 0;
+            double s14 = 0.0;
+            cphForce->getScaled14ExceptionParameters(i, p1, p2, s14);
+            scaled14ScaleMap[make_pair(min(p1, p2), max(p1, p2))] = s14;
+        }
+    }
+    scaled14Entries.clear();
+
     // Identify which exceptions are 1-4 interactions.
 
     set<int> exceptionsWithOffsets;
@@ -902,9 +933,14 @@ void ReferenceCalcNonbondedForceKernel::initialize(const System& system, const N
         force.getExceptionParameters(i, particle1, particle2, chargeProd, sigma, epsilon);
         exclusions[particle1].insert(particle2);
         exclusions[particle2].insert(particle1);
-        if (chargeProd != 0.0 || epsilon != 0.0 || exceptionsWithOffsets.find(i) != exceptionsWithOffsets.end()) {
-            nb14Index[i] = nb14s.size();
+        auto s14It = scaled14ScaleMap.find(make_pair(min(particle1, particle2), max(particle1, particle2)));
+        const bool isCpHScaled14 = (s14It != scaled14ScaleMap.end());
+        if (chargeProd != 0.0 || epsilon != 0.0 || exceptionsWithOffsets.find(i) != exceptionsWithOffsets.end() || isCpHScaled14) {
+            const int idx14 = static_cast<int>(nb14s.size());
+            nb14Index[i] = idx14;
             nb14s.push_back(i);
+            if (isCpHScaled14)
+                scaled14Entries.push_back({idx14, particle1, particle2, s14It->second});
         }
     }
 
@@ -976,9 +1012,31 @@ void ReferenceCalcNonbondedForceKernel::initialize(const System& system, const N
         dispersionCoefficient = NonbondedForceImpl::calcDispersionCorrection(system, force);
     else
         dispersionCoefficient = 0.0;
+
+    if (cphForce != nullptr) {
+        data.updateNonbondedChargesCallback = [this](const vector<double>& newCharges) {
+            if (static_cast<int>(newCharges.size()) != numParticles)
+                throw OpenMMException("ConstantPHForce: Charge vector size does not match NonbondedForce particle count.");
+            for (int i = 0; i < numParticles; ++i) {
+                baseParticleParams[i][0] = newCharges[i];
+                particleParamArray[i][2] = newCharges[i];
+            }
+            for (const auto& entry : scaled14Entries) {
+                const double qProd = entry.coulomb14Scale * newCharges[entry.particle1] * newCharges[entry.particle2];
+                baseExceptionParams[entry.bonded14Index][0] = qProd;
+                bonded14ParamArray[entry.bonded14Index][2] = qProd;
+            }
+        };
+        if (!data.pendingNonbondedCharges.empty()) {
+            data.updateNonbondedChargesCallback(data.pendingNonbondedCharges);
+            data.pendingNonbondedCharges.clear();
+        }
+    }
 }
 
 double ReferenceCalcNonbondedForceKernel::execute(ContextImpl& context, bool includeForces, bool includeEnergy, bool includeDirect, bool includeReciprocal) {
+    if (!includeDirect && !includeReciprocal)
+        return 0.0;
     computeParameters(context);
     vector<Vec3>& posData = extractPositions(context);
     vector<Vec3>& forceData = extractForces(context);
@@ -1010,7 +1068,15 @@ double ReferenceCalcNonbondedForceKernel::execute(ContextImpl& context, bool inc
     }
     if (useSwitchingFunction)
         clj.setUseSwitchingFunction(switchingDistance);
-    clj.calculatePairIxn(numParticles, posData, particleParamArray, exclusions, forceData, includeEnergy ? &energy : NULL, includeDirect, includeReciprocal);
+    vector<double>* electrostaticPotentialPtr = nullptr;
+    if (data.hasConstantPH) {
+        if (!data.nonbondedComputedThisStep) {
+            fill(data.electrostaticPotential.begin(), data.electrostaticPotential.end(), 0.0);
+            data.nonbondedComputedThisStep = true;
+        }
+        electrostaticPotentialPtr = &data.electrostaticPotential;
+    }
+    clj.calculatePairIxn(numParticles, posData, particleParamArray, exclusions, forceData, includeEnergy ? &energy : NULL, includeDirect, includeReciprocal, electrostaticPotentialPtr);
     if (includeDirect) {
         ReferenceBondForce refBondForce;
         ReferenceLJCoulomb14 nonbonded14;
@@ -1019,6 +1085,22 @@ double ReferenceCalcNonbondedForceKernel::execute(ContextImpl& context, bool inc
             nonbonded14.setPeriodic(boxVectors);
         }
         refBondForce.calculateForce(num14, bonded14IndexArray, posData, bonded14ParamArray, forceData, includeEnergy ? &energy : NULL, nonbonded14);
+        if (data.hasConstantPH && !scaled14Entries.empty()) {
+            Vec3* boxVectors = exceptionsArePeriodic ? extractBoxVectors(context) : nullptr;
+            for (const auto& entry : scaled14Entries) {
+                double deltaR[ReferenceForce::LastDeltaRIndex];
+                if (exceptionsArePeriodic)
+                    ReferenceForce::getDeltaRPeriodic(posData[entry.particle2], posData[entry.particle1], boxVectors, deltaR);
+                else
+                    ReferenceForce::getDeltaR(posData[entry.particle2], posData[entry.particle1], deltaR);
+                const double invR = 1.0 / deltaR[ReferenceForce::RIndex];
+                const double pref = ONE_4PI_EPS0 * entry.coulomb14Scale * invR;
+                const double q1 = particleParamArray[entry.particle1][2];
+                const double q2 = particleParamArray[entry.particle2][2];
+                data.electrostaticPotential[entry.particle1] += pref * q2;
+                data.electrostaticPotential[entry.particle2] += pref * q1;
+            }
+        }
         if (periodic || ewald || pme) {
             Vec3* boxVectors = extractBoxVectors(context);
             energy += dispersionCoefficient/(boxVectors[0][0]*boxVectors[1][1]*boxVectors[2][2]);
@@ -1399,6 +1481,235 @@ void ReferenceCalcConstantPotentialForceKernel::updateNeighborList(const Vec3* b
         throw OpenMMException("The periodic box size has decreased to less than twice the nonbonded cutoff.");
     }
     computeNeighborListVoxelHash(*neighborList, numParticles, posData, exclusions, boxVectors, true, nonbondedCutoff, 0.0);
+}
+
+void ReferenceCalcConstantPHForceKernel::initialize(const System& system, const ConstantPHForce& force) {
+    const int numParticles = system.getNumParticles();
+    data.hasConstantPH = true;
+    data.electrostaticPotential.assign(numParticles, 0.0);
+
+    pH = force.getPH();
+    temperature = force.getTemperature();
+    lambdaMass = force.getLambdaMass();
+    thermostatTau = force.getThermostatTau();
+    calibrationMode = force.isCalibrationMode();
+    checkLambdaBounds = force.getCheckLambdaBounds();
+    energyMM = 0.0;
+    energyPH = 0.0;
+    energyDwp = 0.0;
+
+    ConstantPHMath::initializeSystemState(force, numParticles, state);
+
+    currentCharges.assign(numParticles, 0.0);
+    for (int i = 0; i < system.getNumForces(); ++i) {
+        const NonbondedForce* nbForce = dynamic_cast<const NonbondedForce*>(&system.getForce(i));
+        if (nbForce != nullptr) {
+            for (int p = 0; p < numParticles; ++p) {
+                double q = 0.0, sig = 0.0, eps = 0.0;
+                nbForce->getParticleParameters(p, q, sig, eps);
+                currentCharges[p] = q;
+            }
+            break;
+        }
+    }
+    ConstantPHMath::computeAtomCharges(state, currentCharges);
+
+    if (data.updateNonbondedChargesCallback)
+        data.updateNonbondedChargesCallback(currentCharges);
+    else
+        data.pendingNonbondedCharges = currentCharges;
+
+    data.finalizeConstantPHCallback = [this](ContextImpl& ctx) {
+        finalizeStep(ctx);
+    };
+}
+
+double ReferenceCalcConstantPHForceKernel::execute(ContextImpl& context, bool includeForces, bool includeEnergy) {
+    data.constantPHComputedThisStep = true;
+    if (data.nonbondedComputedThisStep) {
+        ConstantPHMath::evaluateLambdaForcesAndEnergies(
+            state, data.electrostaticPotential, pH, temperature, calibrationMode,
+            energyMM, energyPH, energyDwp);
+    }
+    else {
+        vector<double> savedDvdlElec(state.coords.size());
+        for (size_t i = 0; i < state.coords.size(); ++i)
+            savedDvdlElec[i] = state.coords[i].dvdlElec;
+        ConstantPHMath::evaluateLambdaForcesAndEnergies(
+            state, data.electrostaticPotential, pH, temperature, calibrationMode,
+            energyMM, energyPH, energyDwp);
+        for (size_t i = 0; i < state.coords.size(); ++i) {
+            auto& c = state.coords[i];
+            c.dvdlElec = savedDvdlElec[i];
+            c.dvdlTotal = calibrationMode ? c.dvdlElec : (c.dvdlElec + c.dvdlMM + c.dvdlPH + c.dvdlDwp);
+        }
+    }
+    if (!includeEnergy || calibrationMode)
+        return 0.0;
+    return energyMM + energyPH + energyDwp;
+}
+
+void ReferenceCalcConstantPHForceKernel::finalizeStep(ContextImpl& context) {
+    if (data.nonbondedComputedThisStep) {
+        ConstantPHMath::evaluateLambdaForcesAndEnergies(
+            state, data.electrostaticPotential, pH, temperature, calibrationMode,
+            energyMM, energyPH, energyDwp);
+    }
+}
+
+void ReferenceCalcConstantPHForceKernel::postStepUpdate(ContextImpl& context) {
+    const double dt = context.getIntegrator().getStepSize();
+    ConstantPHMath::stepLambdaDynamics(state, dt, lambdaMass, thermostatTau, temperature, calibrationMode, checkLambdaBounds);
+    if (!calibrationMode) {
+        ConstantPHMath::computeAtomCharges(state, currentCharges);
+        if (data.updateNonbondedChargesCallback)
+            data.updateNonbondedChargesCallback(currentCharges);
+    }
+}
+
+void ReferenceCalcConstantPHForceKernel::copyParametersToContext(ContextImpl& context, const ConstantPHForce& force) {
+    if (force.getNumLambdaCoordinates() != static_cast<int>(state.coords.size()))
+        throw OpenMMException("ConstantPHForce::updateParametersInContext: The number of lambda coordinates has changed.");
+
+    pH = force.getPH();
+    temperature = force.getTemperature();
+    lambdaMass = force.getLambdaMass();
+    thermostatTau = force.getThermostatTau();
+    calibrationMode = force.isCalibrationMode();
+    checkLambdaBounds = force.getCheckLambdaBounds();
+    if (!calibrationMode && lambdaMass <= 0.0)
+        throw OpenMMException("ConstantPHForce: lambdaMass must be positive for non-calibration simulations.");
+
+    const int numSites = force.getNumSites();
+    int cIdx = 0;
+    for (int siteIdx = 0; siteIdx < numSites; ++siteIdx) {
+        int typeIndex = 0;
+        vector<int> particles;
+        vector<double> initialLambdas;
+        double barrier = 0.0;
+        int chargeConstraintGroup = 0;
+        bool isBuffer = false;
+        int bufferMultiplier = 1;
+        force.getSiteParameters(siteIdx, typeIndex, particles, initialLambdas,
+                                barrier, chargeConstraintGroup, isBuffer, bufferMultiplier);
+
+        string typeName;
+        int numStates = 1;
+        vector<double> state0Charges;
+        force.getGroupTypeParameters(typeIndex, typeName, numStates, state0Charges);
+
+        if (cIdx + numStates > static_cast<int>(state.coords.size()))
+            throw OpenMMException("ConstantPHForce::updateParametersInContext: Site layout has changed.");
+
+        std::array<double, 10> siteDwp{};
+        if (!isBuffer) {
+            if (state.coords[cIdx].barrier != barrier || state.coords[cIdx].isBuffer)
+                siteDwp = ConstantPHMath::initLambdaDwp(barrier);
+            else
+                siteDwp = state.coords[cIdx].dwpParams;
+        }
+
+        for (int k = 0; k < numStates; ++k) {
+            auto& coord = state.coords[cIdx];
+            if (coord.siteIndex != siteIdx || coord.numStatesInSite != numStates || coord.atomIndices != particles)
+                throw OpenMMException("ConstantPHForce::updateParametersInContext: Site particles or state count cannot be changed.");
+
+            vector<double> chargesB;
+            double refPka = 0.0;
+            vector<double> dvdlCoeffs;
+            force.getGroupTypeStateParameters(typeIndex, k, chargesB, refPka, dvdlCoeffs);
+            if (chargesB.size() != state0Charges.size())
+                throw OpenMMException("ConstantPHForce::updateParametersInContext: State charges size mismatch.");
+
+            coord.barrier = isBuffer ? 0.0 : barrier;
+            coord.dwpParams = siteDwp;
+            coord.refPka = isBuffer ? pH : refPka;
+            coord.dvdlCoeffs = dvdlCoeffs;
+            if (state.useMultiStateConstraints && numStates > 1)
+                coord.maxPolyDegree = ConstantPHMath::computeMultisiteMaxPolyDegree(numStates - 1, static_cast<int>(dvdlCoeffs.size()));
+            else
+                coord.maxPolyDegree = static_cast<int>(dvdlCoeffs.size()) - 1;
+            coord.chargeA = state0Charges;
+            coord.chargeB = chargesB;
+            coord.chargeDiff.resize(state0Charges.size());
+            for (size_t j = 0; j < state0Charges.size(); ++j)
+                coord.chargeDiff[j] = chargesB[j] - state0Charges[j];
+
+            ++cIdx;
+        }
+    }
+
+    ConstantPHMath::computeAtomCharges(state, currentCharges);
+    if (data.updateNonbondedChargesCallback)
+        data.updateNonbondedChargesCallback(currentCharges);
+}
+
+void ReferenceCalcConstantPHForceKernel::getLambdas(ContextImpl& context, vector<double>& lambdas) {
+    lambdas.resize(state.coords.size());
+    for (size_t i = 0; i < state.coords.size(); ++i)
+        lambdas[i] = state.coords[i].lambda;
+}
+
+void ReferenceCalcConstantPHForceKernel::setLambdas(ContextImpl& context, const vector<double>& lambdas) {
+    if (lambdas.size() != state.coords.size())
+        throw OpenMMException("ConstantPHForce::setLambdas: Vector size does not match number of lambda coordinates.");
+    for (size_t i = 0; i < state.coords.size(); ++i) {
+        state.coords[i].lambda = lambdas[i];
+        state.coords[i].oldLambda = lambdas[i];
+    }
+    ConstantPHMath::computeAtomCharges(state, currentCharges);
+    if (data.updateNonbondedChargesCallback)
+        data.updateNonbondedChargesCallback(currentCharges);
+}
+
+void ReferenceCalcConstantPHForceKernel::getLambdaVelocities(ContextImpl& context, vector<double>& velocities) {
+    velocities.resize(state.coords.size());
+    for (size_t i = 0; i < state.coords.size(); ++i)
+        velocities[i] = state.coords[i].velocity;
+}
+
+void ReferenceCalcConstantPHForceKernel::setLambdaVelocities(ContextImpl& context, const vector<double>& velocities) {
+    if (velocities.size() != state.coords.size())
+        throw OpenMMException("ConstantPHForce::setLambdaVelocities: Vector size does not match number of lambda coordinates.");
+    for (size_t i = 0; i < state.coords.size(); ++i)
+        state.coords[i].velocity = velocities[i];
+}
+
+void ReferenceCalcConstantPHForceKernel::getDvdl(ContextImpl& context, vector<double>& dvdl) {
+    dvdl.resize(state.coords.size());
+    for (size_t i = 0; i < state.coords.size(); ++i)
+        dvdl[i] = state.coords[i].dvdlTotal;
+}
+
+void ReferenceCalcConstantPHForceKernel::getDvdlComponents(ContextImpl& context,
+                                                           vector<double>& dvdlElec,
+                                                           vector<double>& dvdlMM,
+                                                           vector<double>& dvdlPH,
+                                                           vector<double>& dvdlDwp) {
+    const size_t n = state.coords.size();
+    dvdlElec.resize(n);
+    dvdlMM.resize(n);
+    dvdlPH.resize(n);
+    dvdlDwp.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        dvdlElec[i] = state.coords[i].dvdlElec;
+        dvdlMM[i] = state.coords[i].dvdlMM;
+        dvdlPH[i] = state.coords[i].dvdlPH;
+        dvdlDwp[i] = state.coords[i].dvdlDwp;
+    }
+}
+
+void ReferenceCalcConstantPHForceKernel::getLambdaPotentialEnergies(ContextImpl& context,
+                                                                    double& energyMMOut,
+                                                                    double& energyPHOut,
+                                                                    double& energyDwpOut) {
+    energyMMOut = energyMM;
+    energyPHOut = energyPH;
+    energyDwpOut = energyDwp;
+}
+
+void ReferenceCalcConstantPHForceKernel::getElectrostaticPotentials(ContextImpl& context, vector<double>& potentials) {
+    potentials = data.electrostaticPotential;
 }
 
 ReferenceCalcCustomNonbondedForceKernel::~ReferenceCalcCustomNonbondedForceKernel() {

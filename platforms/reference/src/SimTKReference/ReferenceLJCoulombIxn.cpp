@@ -189,7 +189,8 @@ void ReferenceLJCoulombIxn::setPeriodicExceptions(bool periodic) {
 
 void ReferenceLJCoulombIxn::calculateEwaldIxn(int numberOfAtoms, vector<Vec3>& atomCoordinates,
                                               vector<vector<double> >& atomParameters, vector<set<int> >& exclusions,
-                                              vector<Vec3>& forces, double* totalEnergy, bool includeDirect, bool includeReciprocal) const {
+                                              vector<Vec3>& forces, double* totalEnergy, bool includeDirect, bool includeReciprocal,
+                                              vector<double>* electrostaticPotential) const {
     typedef std::complex<double> d_complex;
 
     static const double epsilon     =  1.0;
@@ -231,6 +232,14 @@ void ReferenceLJCoulombIxn::calculateEwaldIxn(int numberOfAtoms, vector<Vec3>& a
         // Correction for the neutralizing plasma.
         double volume = periodicBoxVectors[0][0] * periodicBoxVectors[1][1] * periodicBoxVectors[2][2];
         totalSelfEwaldEnergy -= totalCharge*totalCharge/(8*EPSILON0*volume*alphaEwald*alphaEwald);
+
+        if (electrostaticPotential != nullptr) {
+            const double selfCoeff = -2.0 * ONE_4PI_EPS0 * alphaEwald / SQRT_PI;
+            const double plasmaCoeff = -totalCharge / (4.0 * EPSILON0 * volume * alphaEwald * alphaEwald);
+            for (int atomID = 0; atomID < numberOfAtoms; atomID++) {
+                (*electrostaticPotential)[atomID] += selfCoeff * atomParameters[atomID][QIndex] + plasmaCoeff;
+            }
+        }
     }
 
     if (totalEnergy) {
@@ -248,7 +257,7 @@ void ReferenceLJCoulombIxn::calculateEwaldIxn(int numberOfAtoms, vector<Vec3>& a
         vector<double> charges(numberOfAtoms);
         for (int i = 0; i < numberOfAtoms; i++)
             charges[i] = atomParameters[i][QIndex];
-        pme.exec(atomCoordinates, forces, charges, periodicBoxVectors, recipEnergy);
+        pme.exec(atomCoordinates, forces, charges, periodicBoxVectors, recipEnergy, electrostaticPotential);
 
         if (totalEnergy)
             *totalEnergy += recipEnergy;
@@ -282,6 +291,7 @@ void ReferenceLJCoulombIxn::calculateEwaldIxn(int numberOfAtoms, vector<Vec3>& a
         vector<d_complex> eir(kmax*numberOfAtoms*3);
         vector<d_complex> tab_xy(numberOfAtoms);
         vector<d_complex> tab_qxyz(numberOfAtoms);
+        vector<d_complex> tab_xyz(electrostaticPotential != nullptr ? numberOfAtoms : 0);
 
         if (kmax < 1)
             throw OpenMMException("kmax for Ewald summation < 1");
@@ -324,14 +334,11 @@ void ReferenceLJCoulombIxn::calculateEwaldIxn(int numberOfAtoms, vector<Vec3>& a
 
                 for (int rz = lowrz; rz < numRz; rz++) {
 
-                    if (rz >= 0) {
-                        for (int n = 0; n < numberOfAtoms; n++)
-                            tab_qxyz[n] = atomParameters[n][QIndex] * (tab_xy[n] * EIR(rz, n, 2));
-                    }
-
-                    else {
-                        for (int n = 0; n < numberOfAtoms; n++)
-                            tab_qxyz[n] = atomParameters[n][QIndex] * (tab_xy[n] * conj(EIR(-rz, n, 2)));
+                    for (int n = 0; n < numberOfAtoms; n++) {
+                        const d_complex e = tab_xy[n] * (rz >= 0 ? EIR(rz, n, 2) : conj(EIR(-rz, n, 2)));
+                        if (electrostaticPotential != nullptr)
+                            tab_xyz[n] = e;
+                        tab_qxyz[n] = atomParameters[n][QIndex] * e;
                     }
 
                     double cs = 0.0f;
@@ -351,6 +358,13 @@ void ReferenceLJCoulombIxn::calculateEwaldIxn(int numberOfAtoms, vector<Vec3>& a
                         forces[n][0] += 2 * recipCoeff * force * kx ;
                         forces[n][1] += 2 * recipCoeff * force * ky ;
                         forces[n][2] += 2 * recipCoeff * force * kz ;
+                    }
+
+                    if (electrostaticPotential != nullptr) {
+                        const double potCoeff = 2.0 * recipCoeff * ak;
+                        for (int n = 0; n < numberOfAtoms; n++) {
+                            (*electrostaticPotential)[n] += potCoeff * (cs * tab_xyz[n].real() + ss * tab_xyz[n].imag());
+                        }
                     }
 
                     recipEnergy       = recipCoeff * ak * (cs * cs + ss * ss);
@@ -449,7 +463,12 @@ void ReferenceLJCoulombIxn::calculateEwaldIxn(int numberOfAtoms, vector<Vec3>& a
 
         // accumulate energies
 
-        realSpaceEwaldEnergy        = ONE_4PI_EPS0*atomParameters[ii][QIndex]*atomParameters[jj][QIndex]*inverseR*erfc(alphaR);
+        const double dPhiDirect = ONE_4PI_EPS0*inverseR*erfc(alphaR);
+        realSpaceEwaldEnergy        = dPhiDirect*atomParameters[ii][QIndex]*atomParameters[jj][QIndex];
+        if (electrostaticPotential != nullptr) {
+            (*electrostaticPotential)[ii] += dPhiDirect*atomParameters[jj][QIndex];
+            (*electrostaticPotential)[jj] += dPhiDirect*atomParameters[ii][QIndex];
+        }
 
         totalVdwEnergy             += vdwEnergy;
         totalRealSpaceEwaldEnergy  += realSpaceEwaldEnergy;
@@ -477,9 +496,11 @@ void ReferenceLJCoulombIxn::calculateEwaldIxn(int numberOfAtoms, vector<Vec3>& a
                 double r         = deltaR[0][ReferenceForce::RIndex];
                 double inverseR  = 1.0/(deltaR[0][ReferenceForce::RIndex]);
                 double alphaR    = alphaEwald * r;
-                if (erf(alphaR) > 1e-6) {
+                double erfAlphaR = erf(alphaR);
+                double dPhiExcl  = 0.0;
+                if (erfAlphaR > 1e-6) {
                     double dEdR = ONE_4PI_EPS0 * atomParameters[ii][QIndex] * atomParameters[jj][QIndex] * inverseR * inverseR * inverseR;
-                    dEdR = dEdR * (erf(alphaR) - 2 * alphaR * exp (- alphaR * alphaR) / SQRT_PI);
+                    dEdR = dEdR * (erfAlphaR - 2 * alphaR * exp (- alphaR * alphaR) / SQRT_PI);
 
                     // accumulate forces
 
@@ -491,10 +512,15 @@ void ReferenceLJCoulombIxn::calculateEwaldIxn(int numberOfAtoms, vector<Vec3>& a
 
                     // accumulate energies
 
-                    realSpaceEwaldEnergy = ONE_4PI_EPS0*atomParameters[ii][QIndex]*atomParameters[jj][QIndex]*inverseR*erf(alphaR);
+                    dPhiExcl = ONE_4PI_EPS0*inverseR*erfAlphaR;
                 }
                 else {
-                    realSpaceEwaldEnergy = alphaEwald*TWO_OVER_SQRT_PI*ONE_4PI_EPS0*atomParameters[ii][QIndex]*atomParameters[jj][QIndex];
+                    dPhiExcl = alphaEwald*TWO_OVER_SQRT_PI*ONE_4PI_EPS0;
+                }
+                realSpaceEwaldEnergy = dPhiExcl*atomParameters[ii][QIndex]*atomParameters[jj][QIndex];
+                if (electrostaticPotential != nullptr) {
+                    (*electrostaticPotential)[ii] -= dPhiExcl*atomParameters[jj][QIndex];
+                    (*electrostaticPotential)[jj] -= dPhiExcl*atomParameters[ii][QIndex];
                 }
 
                 if(ljpme){
@@ -542,18 +568,19 @@ void ReferenceLJCoulombIxn::calculateEwaldIxn(int numberOfAtoms, vector<Vec3>& a
 
 void ReferenceLJCoulombIxn::calculatePairIxn(int numberOfAtoms, vector<Vec3>& atomCoordinates,
                                              vector<vector<double> >& atomParameters, vector<set<int> >& exclusions,
-                                             vector<Vec3>& forces, double* totalEnergy, bool includeDirect, bool includeReciprocal) const {
+                                             vector<Vec3>& forces, double* totalEnergy, bool includeDirect, bool includeReciprocal,
+                                             vector<double>* electrostaticPotential) const {
 
     if (ewald || pme || ljpme) {
         calculateEwaldIxn(numberOfAtoms, atomCoordinates, atomParameters, exclusions, forces,
-                          totalEnergy, includeDirect, includeReciprocal);
+                          totalEnergy, includeDirect, includeReciprocal, electrostaticPotential);
         return;
     }
     if (!includeDirect)
         return;
     if (cutoff) {
         for (auto& pair : *neighborList)
-            calculateOneIxn(pair.first, pair.second, atomCoordinates, atomParameters, forces, totalEnergy);
+            calculateOneIxn(pair.first, pair.second, atomCoordinates, atomParameters, forces, totalEnergy, electrostaticPotential);
     }
     else {
         for (int ii = 0; ii < numberOfAtoms; ii++) {
@@ -561,7 +588,7 @@ void ReferenceLJCoulombIxn::calculatePairIxn(int numberOfAtoms, vector<Vec3>& at
 
             for (int jj = ii+1; jj < numberOfAtoms; jj++)
                 if (exclusions[jj].find(ii) == exclusions[jj].end())
-                    calculateOneIxn(ii, jj, atomCoordinates, atomParameters, forces, totalEnergy);
+                    calculateOneIxn(ii, jj, atomCoordinates, atomParameters, forces, totalEnergy, electrostaticPotential);
         }
     }
 }
@@ -581,7 +608,7 @@ void ReferenceLJCoulombIxn::calculatePairIxn(int numberOfAtoms, vector<Vec3>& at
 
 void ReferenceLJCoulombIxn::calculateOneIxn(int ii, int jj, vector<Vec3>& atomCoordinates,
                                             vector<vector<double> >& atomParameters, vector<Vec3>& forces,
-                                            double* totalEnergy) const {
+                                            double* totalEnergy, vector<double>* electrostaticPotential) const {
     double deltaR[2][ReferenceForce::LastDeltaRIndex];
 
     // get deltaR, R2, and R between 2 atoms
@@ -619,10 +646,14 @@ void ReferenceLJCoulombIxn::calculateOneIxn(int ii, int jj, vector<Vec3>& atomCo
         dEdR -= energy*switchDeriv*inverseR;
         energy *= switchValue;
     }
-    if (cutoff)
-        energy += ONE_4PI_EPS0*atomParameters[ii][QIndex]*atomParameters[jj][QIndex]*(inverseR+krf*r2-crf);
-    else
-        energy += ONE_4PI_EPS0*atomParameters[ii][QIndex]*atomParameters[jj][QIndex]*inverseR;
+    const double dPhi = cutoff
+                            ? (ONE_4PI_EPS0*(inverseR+krf*r2-crf))
+                            : (ONE_4PI_EPS0*inverseR);
+    energy += dPhi*atomParameters[ii][QIndex]*atomParameters[jj][QIndex];
+    if (electrostaticPotential != nullptr) {
+        (*electrostaticPotential)[ii] += dPhi*atomParameters[jj][QIndex];
+        (*electrostaticPotential)[jj] += dPhi*atomParameters[ii][QIndex];
+    }
 
     // accumulate forces
 

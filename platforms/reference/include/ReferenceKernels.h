@@ -32,6 +32,7 @@
 
 #include "ReferencePlatform.h"
 #include "openmm/kernels.h"
+#include "openmm/internal/ConstantPHMath.h"
 #include "openmm/internal/CustomCPPForceImpl.h"
 #include "openmm/internal/CustomNonbondedForceImpl.h"
 #include "openmm/internal/windowsExport.h"
@@ -635,7 +636,8 @@ private:
  */
 class ReferenceCalcNonbondedForceKernel : public CalcNonbondedForceKernel {
 public:
-    ReferenceCalcNonbondedForceKernel(std::string name, const Platform& platform) : CalcNonbondedForceKernel(name, platform) {
+    ReferenceCalcNonbondedForceKernel(std::string name, const Platform& platform, ReferencePlatform::PlatformData& data) :
+            CalcNonbondedForceKernel(name, platform), data(data), neighborList(NULL) {
     }
     ~ReferenceCalcNonbondedForceKernel();
     /**
@@ -685,13 +687,21 @@ public:
      */
     void getLJPMEParameters(double& alpha, int& nx, int& ny, int& nz) const;
 private:
+    struct Scaled14Entry {
+        int bonded14Index;
+        int particle1;
+        int particle2;
+        double coulomb14Scale;
+    };
     void computeParameters(ContextImpl& context);
+    ReferencePlatform::PlatformData& data;
     int numParticles, num14;
     std::vector<std::vector<int> >bonded14IndexArray;
     std::vector<std::vector<double> > particleParamArray, bonded14ParamArray;
     std::vector<std::array<double, 3> > baseParticleParams, baseExceptionParams;
     std::map<std::pair<std::string, int>, std::array<double, 3> > particleParamOffsets, exceptionParamOffsets;
     std::map<int, int> nb14Index;
+    std::vector<Scaled14Entry> scaled14Entries;
     double nonbondedCutoff, switchingDistance, rfDielectric, ewaldAlpha, ewaldDispersionAlpha, dispersionCoefficient;
     int kmax[3], gridSize[3], dispersionGridSize[3];
     bool useSwitchingFunction, exceptionsArePeriodic;
@@ -770,6 +780,97 @@ private:
     Vec3 externalField;
     NeighborList* neighborList;
     ReferenceConstantPotentialSolver* solver;
+};
+
+/**
+ * This kernel is invoked by ConstantPHForce to evaluate lambda-space forces and energies
+ * and to advance lambda coordinates during constant-pH molecular dynamics.
+ */
+class ReferenceCalcConstantPHForceKernel : public CalcConstantPHForceKernel {
+public:
+    ReferenceCalcConstantPHForceKernel(std::string name, const Platform& platform, ReferencePlatform::PlatformData& data) :
+            CalcConstantPHForceKernel(name, platform), data(data),
+            pH(7.0), temperature(300.0), lambdaMass(5.0), thermostatTau(2.0),
+            calibrationMode(false), checkLambdaBounds(true),
+            energyMM(0.0), energyPH(0.0), energyDwp(0.0) {
+    }
+    /**
+     * Initialize the kernel.
+     *
+     * @param system     the System this kernel will be applied to
+     * @param force      the ConstantPHForce this kernel will be used for
+     */
+    void initialize(const System& system, const ConstantPHForce& force) override;
+    /**
+     * Execute the kernel to compute lambda-space forces and/or energies.
+     *
+     * @param context        the context in which to execute this kernel
+     * @param includeForces  true if forces should be calculated
+     * @param includeEnergy  true if the energy should be calculated
+     * @return the lambda-space potential energy contribution (V_MM + V_pH + V_dwp)
+     */
+    double execute(ContextImpl& context, bool includeForces, bool includeEnergy) override;
+    /**
+     * Advance lambda coordinates and velocities at the end of an integration step
+     * and scatter updated atomic charges and 1-4 exceptions to NonbondedForce.
+     *
+     * @param context    the context in which to execute this kernel
+     */
+    void postStepUpdate(ContextImpl& context) override;
+    /**
+     * Copy updated parameters from ConstantPHForce into the Context.
+     *
+     * @param context    the context to copy parameters to
+     * @param force      the ConstantPHForce to copy the parameters from
+     */
+    void copyParametersToContext(ContextImpl& context, const ConstantPHForce& force) override;
+    /**
+     * Get the current lambda coordinate values.
+     */
+    void getLambdas(ContextImpl& context, std::vector<double>& lambdas) override;
+    /**
+     * Set the current lambda coordinate values and update dependent charges.
+     */
+    void setLambdas(ContextImpl& context, const std::vector<double>& lambdas) override;
+    /**
+     * Get the current lambda coordinate velocities.
+     */
+    void getLambdaVelocities(ContextImpl& context, std::vector<double>& velocities) override;
+    /**
+     * Set the current lambda coordinate velocities.
+     */
+    void setLambdaVelocities(ContextImpl& context, const std::vector<double>& velocities) override;
+    /**
+     * Get the total dV/dlambda for each lambda coordinate.
+     */
+    void getDvdl(ContextImpl& context, std::vector<double>& dvdl) override;
+    /**
+     * Get the decomposed dV/dlambda components for each lambda coordinate.
+     */
+    void getDvdlComponents(ContextImpl& context,
+                           std::vector<double>& dvdlElec,
+                           std::vector<double>& dvdlMM,
+                           std::vector<double>& dvdlPH,
+                           std::vector<double>& dvdlDwp) override;
+    /**
+     * Get the lambda-space potential energy components.
+     */
+    void getLambdaPotentialEnergies(ContextImpl& context,
+                                    double& energyMM,
+                                    double& energyPH,
+                                    double& energyDwp) override;
+    /**
+     * Get the per-particle electrostatic potentials dV_elec/dq_i.
+     */
+    void getElectrostaticPotentials(ContextImpl& context, std::vector<double>& potentials) override;
+private:
+    void finalizeStep(ContextImpl& context);
+    ReferencePlatform::PlatformData& data;
+    ConstantPHSystemState state;
+    std::vector<double> currentCharges;
+    double pH, temperature, lambdaMass, thermostatTau;
+    bool calibrationMode, checkLambdaBounds;
+    double energyMM, energyPH, energyDwp;
 };
 
 /**

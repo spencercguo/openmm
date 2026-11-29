@@ -36,10 +36,13 @@
 #include "openmm/internal/windowsExport.h"
 #include "ReferenceConstraints.h"
 #include "ReferenceVirtualSites.h"
+#include <functional>
 #include <map>
 #include <vector>
 
 namespace OpenMM {
+
+class ContextImpl;
 
 /**
  * This Platform subclass uses the reference implementations of all the OpenMM kernels.
@@ -75,6 +78,13 @@ public:
     ReferenceConstraints* constraints;
     ReferenceVirtualSites* virtualSites;
     std::map<std::string, double>* energyParameterDerivatives;
+    bool hasConstantPH;
+    bool nonbondedComputedThisStep;
+    bool constantPHComputedThisStep;
+    std::vector<double> electrostaticPotential;
+    std::vector<double> pendingNonbondedCharges;
+    std::function<void(const std::vector<double>&)> updateNonbondedChargesCallback;
+    std::function<void(ContextImpl&)> finalizeConstantPHCallback;
 };
 } // namespace OpenMM
 

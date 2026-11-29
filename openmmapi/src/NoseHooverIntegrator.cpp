@@ -358,6 +358,7 @@ void NoseHooverIntegrator::step(int steps) {
         context->updateContextState();
         context->calcForcesAndEnergy(true, false, getIntegrationForceGroups());
         kernel.getAs<IntegrateNoseHooverStepKernel>().execute(*context, *this);
+        context->postStepUpdate();
     }
 }
 

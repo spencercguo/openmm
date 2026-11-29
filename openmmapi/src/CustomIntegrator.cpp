@@ -141,6 +141,7 @@ void CustomIntegrator::step(int steps) {
     globalsAreCurrent = false;
     for (int i = 0; i < steps; ++i) {
         kernel.getAs<IntegrateCustomStepKernel>().execute(*context, *this, forcesAreValid);
+        context->postStepUpdate();
     }
 }
 

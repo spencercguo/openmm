@@ -672,7 +672,7 @@ class SwigInputBuilder:
 
                         if pType.find('&')>=0 and \
                           'const' not in pType.split() and \
-                          key not in self.configModule.NO_OUTPUT_ARGS and \
+                          (shortClassName, methName, pName) not in self.configModule.NO_OUTPUT_ARGS and \
                           len(valueUnits[1])>0:
                             try:
                                 unitType=valueUnits[1][outputIndex]

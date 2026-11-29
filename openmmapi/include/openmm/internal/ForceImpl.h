@@ -95,6 +95,14 @@ public:
      */
     virtual double calcForcesAndEnergy(ContextImpl& context, bool includeForces, bool includeEnergy, int groups) = 0;
     /**
+     * This method is called at the end of each integration time step, allowing forces with
+     * auxiliary dynamical variables (such as ConstantPHForce) to advance their state after
+     * atomic forces and positions have been updated.
+     *
+     * @param context        the context in which the system is being simulated
+     */
+    virtual void postStepUpdate(ContextImpl& context) {}
+    /**
      * Get a map containing the default values for all adjustable parameters defined by this ForceImpl.  These
      * parameters and their default values will automatically be added to the Context.
      */

@@ -71,5 +71,6 @@ void VerletIntegrator::step(int steps) {
         context->updateContextState();
         context->calcForcesAndEnergy(true, false, getIntegrationForceGroups());
         kernel.getAs<IntegrateVerletStepKernel>().execute(*context, *this);
+        context->postStepUpdate();
     }
 }

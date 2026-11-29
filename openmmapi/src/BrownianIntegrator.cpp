@@ -90,5 +90,6 @@ void BrownianIntegrator::step(int steps) {
         context->updateContextState();
         context->calcForcesAndEnergy(true, false, getIntegrationForceGroups());
         kernel.getAs<IntegrateBrownianStepKernel>().execute(*context, *this);
+        context->postStepUpdate();
     }
 }

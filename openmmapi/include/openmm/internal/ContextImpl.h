@@ -235,6 +235,11 @@ public:
      */
     bool updateContextState();
     /**
+     * This should be called at the end of each integration time step.  It calls postStepUpdate() on each
+     * ForceImpl in the system.
+     */
+    void postStepUpdate();
+    /**
      * Get the list of ForceImpls belonging to this ContextImpl.
      */
     const std::vector<ForceImpl*>& getForceImpls() const;

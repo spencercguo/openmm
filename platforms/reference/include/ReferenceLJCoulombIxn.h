@@ -68,7 +68,7 @@ class ReferenceLJCoulombIxn {
           
       void calculateOneIxn(int atom1, int atom2, std::vector<OpenMM::Vec3>& atomCoordinates,
                            std::vector<std::vector<double> >& atomParameters, std::vector<OpenMM::Vec3>& forces,
-                           double* totalEnergy) const;
+                           double* totalEnergy, std::vector<double>* electrostaticPotential = nullptr) const;
 
 
    public:
@@ -185,7 +185,8 @@ class ReferenceLJCoulombIxn {
           
       void calculatePairIxn(int numberOfAtoms, std::vector<OpenMM::Vec3>& atomCoordinates,
                             std::vector<std::vector<double> >& atomParameters, std::vector<std::set<int> >& exclusions,
-                            std::vector<OpenMM::Vec3>& forces, double* totalEnergy, bool includeDirect, bool includeReciprocal) const;
+                            std::vector<OpenMM::Vec3>& forces, double* totalEnergy, bool includeDirect, bool includeReciprocal,
+                            std::vector<double>* electrostaticPotential = nullptr) const;
 
 private:
       /**---------------------------------------------------------------------------------------
@@ -206,7 +207,8 @@ private:
           
       void calculateEwaldIxn(int numberOfAtoms, std::vector<OpenMM::Vec3>& atomCoordinates,
                              std::vector<std::vector<double> >& atomParameters, std::vector<std::set<int> >& exclusions,
-                             std::vector<OpenMM::Vec3>& forces, double* totalEnergy, bool includeDirect, bool includeReciprocal) const;
+                             std::vector<OpenMM::Vec3>& forces, double* totalEnergy, bool includeDirect, bool includeReciprocal,
+                             std::vector<double>* electrostaticPotential = nullptr) const;
 };
 
 } // namespace OpenMM

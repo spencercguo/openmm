@@ -47,9 +47,11 @@ KernelImpl* ReferenceKernelFactory::createKernelImpl(std::string name, const Pla
     if (name == MinimizeKernel::Name())
         return new ReferenceMinimizeKernel(name, platform);
     if (name == CalcNonbondedForceKernel::Name())
-        return new ReferenceCalcNonbondedForceKernel(name, platform);
+        return new ReferenceCalcNonbondedForceKernel(name, platform, data);
     if (name == CalcConstantPotentialForceKernel::Name())
         return new ReferenceCalcConstantPotentialForceKernel(name, platform);
+    if (name == CalcConstantPHForceKernel::Name())
+        return new ReferenceCalcConstantPHForceKernel(name, platform, data);
     if (name == CalcCustomNonbondedForceKernel::Name())
         return new ReferenceCalcCustomNonbondedForceKernel(name, platform, data);
     if (name == CalcHarmonicBondForceKernel::Name())

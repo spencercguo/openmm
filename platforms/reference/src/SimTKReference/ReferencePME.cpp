@@ -475,59 +475,46 @@ void ReferencePME::grid_interpolate_force(const Vec3 recipBoxVectors[3], const v
 }
 
 
+double ReferencePME::grid_interpolate_atom_charge_derivative(int i) const {
+    double dq = 0;
+
+    /* Grid index for the actual atom position */
+    int x0index = particleindex[i][0];
+    int y0index = particleindex[i][1];
+    int z0index = particleindex[i][2];
+
+    /* Bspline factors for this atom in each dimension , calculated from fractional coordinates */
+    const double* thetax  = &(bsplines_theta[0][i*order]);
+    const double* thetay  = &(bsplines_theta[1][i*order]);
+    const double* thetaz  = &(bsplines_theta[2][i*order]);
+
+    for (int ix = 0; ix < order; ix++) {
+        int xindex = (x0index + ix) % ngrid[0];
+        double tx  = thetax[ix];
+
+        for (int iy = 0; iy < order; iy++) {
+            int yindex = (y0index + iy) % ngrid[1];
+            double ty  = thetay[iy];
+
+            for (int iz = 0; iz < order; iz++) {
+                int zindex = (z0index + iz) % ngrid[2];
+                double tz  = thetaz[iz];
+                int index  = xindex*ngrid[1]*ngrid[2] + yindex*ngrid[2] + zindex;
+                double gridvalue = grid[index].real();
+                dq += tx*ty*tz*gridvalue;
+            }
+        }
+    }
+
+    return dq;
+}
+
 void ReferencePME::grid_interpolate_charge_derivatives(const Vec3 recipBoxVectors[3], const vector<double>& charges,
             vector<double>& chargeDerivatives, const vector<int>& chargeIndices) {
     /* This is similar to grid_interpolate_force() */
-    
     int nderiv = chargeIndices.size();
     for (int ideriv = 0; ideriv < nderiv; ideriv++) {
-        int i = chargeIndices[ideriv];
-        double dq = 0;
-
-        /* Grid index for the actual atom position */
-        int x0index = particleindex[i][0];
-        int y0index = particleindex[i][1];
-        int z0index = particleindex[i][2];
-
-        /* Bspline factors for this atom in each dimension , calculated from fractional coordinates */
-        double* thetax  = &(bsplines_theta[0][i*order]);
-        double* thetay  = &(bsplines_theta[1][i*order]);
-        double* thetaz  = &(bsplines_theta[2][i*order]);
-
-        /* See grid_spread_charge() for comments about the order here, and only interpolation in one direction */
-
-        /* Since we will add order^3 (typically 5*5*5=125) terms to the charge
-         * derivative on each particle, we use a temporary dq variable, and only
-         * add it to memory forces[] at the end.
-         */
-        for (int ix = 0; ix < order; ix++) {
-            int xindex = (x0index + ix) % ngrid[0];
-            /* Get the bspline factor with respect to the x coordinate */
-            double tx  = thetax[ix];
-
-            for (int iy = 0; iy < order; iy++) {
-                int yindex = (y0index + iy) % ngrid[1];
-                /* bspline wrt y */
-                double ty  = thetay[iy];
-
-                for (int iz = 0; iz < order; iz++) {
-                    /* Can be optimized, but we keep it simple here */
-                    int zindex = (z0index + iz) % ngrid[2];
-                    /* bspline wrt z */
-                    double tz  = thetaz[iz];
-                    int index  = xindex*ngrid[1]*ngrid[2] + yindex*ngrid[2] + zindex;
-
-                    /* Get the fft+convoluted+ifft:d data from the grid, which must be real by definition */
-                    /* Checking that the imaginary part is indeed zero might be a good check :-) */
-                    double gridvalue = grid[index].real();
-
-                    /* The d component of the force is calculated by taking the derived bspline in dimension d, normal bsplines in the other two */
-                    dq += tx*ty*tz*gridvalue;
-                }
-            }
-        }
-
-        chargeDerivatives[ideriv] += dq;
+        chargeDerivatives[ideriv] += grid_interpolate_atom_charge_derivative(chargeIndices[ideriv]);
     }
 }
 
@@ -551,6 +538,11 @@ ReferencePME::ReferencePME(double ewaldcoeff, int natoms, const int ngrid[3], in
 
 void ReferencePME::exec(const vector<Vec3>& atomCoordinates, vector<Vec3>& forces, const vector<double>& charges,
             const Vec3 periodicBoxVectors[3], double& energy) {
+    exec(atomCoordinates, forces, charges, periodicBoxVectors, energy, nullptr);
+}
+
+void ReferencePME::exec(const vector<Vec3>& atomCoordinates, vector<Vec3>& forces, const vector<double>& charges,
+            const Vec3 periodicBoxVectors[3], double& energy, vector<double>* chargeDerivatives) {
     /* Routine is called with coordinates in x, a box, and charges in q */
 
     Vec3 recipBoxVectors[3];
@@ -588,6 +580,13 @@ void ReferencePME::exec(const vector<Vec3>& atomCoordinates, vector<Vec3>& force
 
     /* Get the particle forces from the grid and bsplines in the pme structure */
     grid_interpolate_force(recipBoxVectors, charges, forces);
+
+    /* Optionally accumulate per-atom charge derivatives dE/dq_i on the same inverse-FFT grid */
+    if (chargeDerivatives != nullptr) {
+        for (int i = 0; i < natoms; i++) {
+            (*chargeDerivatives)[i] += grid_interpolate_atom_charge_derivative(i);
+        }
+    }
 }
 
 void ReferencePME::exec_charge_derivatives(const vector<Vec3>& atomCoordinates, vector<double>& chargeDerivatives,

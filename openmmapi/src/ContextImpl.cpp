@@ -335,6 +335,11 @@ bool ContextImpl::updateContextState() {
     return forcesInvalid;
 }
 
+void ContextImpl::postStepUpdate() {
+    for (auto force : forceImpls)
+        force->postStepUpdate(*this);
+}
+
 const vector<ForceImpl*>& ContextImpl::getForceImpls() const {
     return forceImpls;
 }
