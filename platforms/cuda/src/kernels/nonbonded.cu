@@ -39,6 +39,13 @@ __device__ void saveSingleForce(int atom, real3 force, unsigned long long* force
         atomicAdd(&forceBuffers[atom+2*PADDED_NUM_ATOMS], static_cast<unsigned long long>(realToFixedPoint(force.z)));
 }
 
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+__device__ void saveSinglePhi(int atom, real phi, unsigned long long* phiBuffer) {
+    if (phi != 0)
+        atomicAdd(&phiBuffer[atom], static_cast<unsigned long long>(realToFixedPoint(phi)));
+}
+#endif
+
 /**
  * Compute nonbonded interactions. The kernel is separated into two parts,
  * tiles with exclusions and tiles without exclusions. It relies heavily on 
@@ -127,6 +134,9 @@ extern "C" __global__ void computeNonbonded(
         const unsigned int x = tileIndices.x;
         const unsigned int y = tileIndices.y;
         real3 force = make_real3(0);
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+        real phi1 = 0.0f;
+#endif
         unsigned int atom1 = x*TILE_SIZE + tgx;
         real4 posq1 = posq[atom1];
         LOAD_ATOM1_PARAMETERS
@@ -159,6 +169,10 @@ extern "C" __global__ void computeNonbonded(
                 real3 dEdR1 = make_real3(0);
                 real3 dEdR2 = make_real3(0);
 #endif
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+                real dPhi1 = 0.0f;
+                real dPhi2 = 0.0f;
+#endif
 #ifdef USE_EXCLUSIONS
                 bool isExcluded = (atom1 >= NUM_ATOMS || atom2 >= NUM_ATOMS || !(excl & 0x1));
 #endif
@@ -166,6 +180,9 @@ extern "C" __global__ void computeNonbonded(
                 const real interactionScale = 0.5f;
                 COMPUTE_INTERACTION
                 energy += 0.5f*tempEnergy;
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+                phi1 += dPhi1;
+#endif
 #ifdef INCLUDE_FORCES
 #ifdef USE_SYMMETRIC
                 force.x -= delta.x*dEdR;
@@ -190,6 +207,9 @@ extern "C" __global__ void computeNonbonded(
             shflForce.x = 0.0f;
             shflForce.y = 0.0f;
             shflForce.z = 0.0f;
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+            real shflPhi = 0.0f;
+#endif
             DECLARE_LOCAL_PARAMETERS
             LOAD_LOCAL_PARAMETERS_FROM_GLOBAL
 #ifdef USE_EXCLUSIONS
@@ -214,6 +234,10 @@ extern "C" __global__ void computeNonbonded(
                 real3 dEdR1 = make_real3(0);
                 real3 dEdR2 = make_real3(0);
 #endif
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+                real dPhi1 = 0.0f;
+                real dPhi2 = 0.0f;
+#endif
 #ifdef USE_EXCLUSIONS
                 bool isExcluded = (atom1 >= NUM_ATOMS || atom2 >= NUM_ATOMS || !(excl & 0x1));
 #endif
@@ -221,6 +245,10 @@ extern "C" __global__ void computeNonbonded(
                 const real interactionScale = 1.0f;
                 COMPUTE_INTERACTION
                 energy += tempEnergy;
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+                phi1 += dPhi1;
+                shflPhi += dPhi2;
+#endif
 #ifdef INCLUDE_FORCES
 #ifdef USE_SYMMETRIC
                 delta *= dEdR;
@@ -254,6 +282,10 @@ extern "C" __global__ void computeNonbonded(
             atomicAdd(&forceBuffers[offset+PADDED_NUM_ATOMS], static_cast<unsigned long long>(realToFixedPoint(shflForce.y)));
             atomicAdd(&forceBuffers[offset+2*PADDED_NUM_ATOMS], static_cast<unsigned long long>(realToFixedPoint(shflForce.z)));
 #endif
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+            if (shflPhi != 0)
+                atomicAdd(&phiBuffer[offset], static_cast<unsigned long long>(realToFixedPoint(shflPhi)));
+#endif
         }
         // Write results for on and off diagonal tiles
 #ifdef INCLUDE_FORCES
@@ -261,6 +293,10 @@ extern "C" __global__ void computeNonbonded(
         atomicAdd(&forceBuffers[offset], static_cast<unsigned long long>(realToFixedPoint(force.x)));
         atomicAdd(&forceBuffers[offset+PADDED_NUM_ATOMS], static_cast<unsigned long long>(realToFixedPoint(force.y)));
         atomicAdd(&forceBuffers[offset+2*PADDED_NUM_ATOMS], static_cast<unsigned long long>(realToFixedPoint(force.z)));
+#endif
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+        if (phi1 != 0)
+            atomicAdd(&phiBuffer[x*TILE_SIZE + tgx], static_cast<unsigned long long>(realToFixedPoint(phi1)));
 #endif
     }
 
@@ -288,6 +324,9 @@ extern "C" __global__ void computeNonbonded(
     while (pos < end) {
         const bool hasExclusions = false;
         real3 force = make_real3(0);
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+        real phi1 = 0.0f;
+#endif
         bool includeTile = true;
 
         // Extract the coordinates of this tile.
@@ -340,6 +379,9 @@ extern "C" __global__ void computeNonbonded(
             shflForce.x = 0.0f;
             shflForce.y = 0.0f;
             shflForce.z = 0.0f;
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+            real shflPhi = 0.0f;
+#endif
             if (j < PADDED_NUM_ATOMS) {
                 // Load position of atom j from from global memory
                 shflPosq = posq[j];
@@ -372,6 +414,10 @@ extern "C" __global__ void computeNonbonded(
                     real3 dEdR1 = make_real3(0);
                     real3 dEdR2 = make_real3(0);
 #endif
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+                    real dPhi1 = 0.0f;
+                    real dPhi2 = 0.0f;
+#endif
 #ifdef USE_EXCLUSIONS
                     bool isExcluded = (atom1 >= NUM_ATOMS || atom2 >= NUM_ATOMS);
 #endif
@@ -379,6 +425,10 @@ extern "C" __global__ void computeNonbonded(
                     const real interactionScale = 1.0f;
                     COMPUTE_INTERACTION
                     energy += tempEnergy;
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+                    phi1 += dPhi1;
+                    shflPhi += dPhi2;
+#endif
 #ifdef INCLUDE_FORCES
 #ifdef USE_SYMMETRIC
                     delta *= dEdR;
@@ -424,6 +474,10 @@ extern "C" __global__ void computeNonbonded(
                     real3 dEdR1 = make_real3(0);
                     real3 dEdR2 = make_real3(0);
 #endif
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+                    real dPhi1 = 0.0f;
+                    real dPhi2 = 0.0f;
+#endif
 #ifdef USE_EXCLUSIONS
                     bool isExcluded = (atom1 >= NUM_ATOMS || atom2 >= NUM_ATOMS);
 #endif
@@ -431,6 +485,10 @@ extern "C" __global__ void computeNonbonded(
                     const real interactionScale = 1.0f;
                     COMPUTE_INTERACTION
                     energy += tempEnergy;
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+                    phi1 += dPhi1;
+                    shflPhi += dPhi2;
+#endif
 #ifdef INCLUDE_FORCES
 #ifdef USE_SYMMETRIC
                     delta *= dEdR;
@@ -470,6 +528,17 @@ extern "C" __global__ void computeNonbonded(
                 atomicAdd(&forceBuffers[atom2+2*PADDED_NUM_ATOMS], static_cast<unsigned long long>(realToFixedPoint(shflForce.z)));
             }
 #endif
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+            if (phi1 != 0)
+                atomicAdd(&phiBuffer[atom1], static_cast<unsigned long long>(realToFixedPoint(phi1)));
+#ifdef USE_NEIGHBOR_LIST
+            unsigned int phiAtom2 = atomIndices[threadIdx.x];
+#else
+            unsigned int phiAtom2 = y*TILE_SIZE + tgx;
+#endif
+            if (phiAtom2 < PADDED_NUM_ATOMS && shflPhi != 0)
+                atomicAdd(&phiBuffer[phiAtom2], static_cast<unsigned long long>(realToFixedPoint(shflPhi)));
+#endif
         }
         pos++;
     }
@@ -501,6 +570,10 @@ extern "C" __global__ void computeNonbonded(
         real3 dEdR1 = make_real3(0);
         real3 dEdR2 = make_real3(0);
 #endif
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+        real dPhi1 = 0.0f;
+        real dPhi2 = 0.0f;
+#endif
         bool hasExclusions = false;
         bool isExcluded = false;
         real tempEnergy = 0.0f;
@@ -514,6 +587,10 @@ extern "C" __global__ void computeNonbonded(
 #endif
         saveSingleForce(atom1, -dEdR1, forceBuffers);
         saveSingleForce(atom2, -dEdR2, forceBuffers);
+#endif
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+        saveSinglePhi(atom1, dPhi1, phiBuffer);
+        saveSinglePhi(atom2, dPhi2, phiBuffer);
 #endif
     }
 #endif

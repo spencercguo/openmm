@@ -23,6 +23,7 @@
  * -------------------------------------------------------------------------- */
 
 #include "openmm/Context.h"
+#include "openmm/ConstantPHForce.h"
 #include "openmm/internal/NonbondedForceImpl.h"
 #include "openmm/common/BondedUtilities.h"
 #include "openmm/common/CommonCalcNonbondedForce.h"
@@ -42,7 +43,7 @@ using namespace std;
 
 class CommonCalcNonbondedForceKernel::ForceInfo : public ComputeForceInfo {
 public:
-    ForceInfo(const NonbondedForce& force) : force(force) {
+    ForceInfo(const NonbondedForce& force, const map<pair<int, int>, double>& scaled14ScaleMap) : force(force), scaled14ScaleMap(scaled14ScaleMap) {
         particleOffset.resize(force.getNumParticles(), -1);
         exceptionOffset.resize(force.getNumExceptions(), -1);
         for (int i = 0; i < force.getNumParticleParameterOffsets(); i++) {
@@ -100,15 +101,47 @@ public:
             if (parameter1 != parameter2 || chargeProdScale1 != chargeProdScale2 || sigmaScale1 != sigmaScale2 || epsilonScale1 != epsilonScale2)
                 return false;
         }
-        int particle1, particle2;
+        int p1a, p2a, p1b, p2b;
         double chargeProd1, chargeProd2, sigma1, sigma2, epsilon1, epsilon2;
-        force.getExceptionParameters(group1, particle1, particle2, chargeProd1, sigma1, epsilon1);
-        force.getExceptionParameters(group2, particle1, particle2, chargeProd2, sigma2, epsilon2);
+        force.getExceptionParameters(group1, p1a, p2a, chargeProd1, sigma1, epsilon1);
+        force.getExceptionParameters(group2, p1b, p2b, chargeProd2, sigma2, epsilon2);
+        if (!scaled14ScaleMap.empty()) {
+            auto it1 = scaled14ScaleMap.find(make_pair(min(p1a, p2a), max(p1a, p2a)));
+            auto it2 = scaled14ScaleMap.find(make_pair(min(p1b, p2b), max(p1b, p2b)));
+            if ((it1 != scaled14ScaleMap.end()) != (it2 != scaled14ScaleMap.end()))
+                return false;
+            if (it1 != scaled14ScaleMap.end() && it1->second != it2->second)
+                return false;
+        }
         return (chargeProd1 == chargeProd2 && sigma1 == sigma2 && epsilon1 == epsilon2);
     }
 private:
     const NonbondedForce& force;
+    map<pair<int, int>, double> scaled14ScaleMap;
     vector<int> particleOffset, exceptionOffset;
+};
+
+class CommonCalcNonbondedForceKernel::ConstantPHReorderListener : public ComputeContext::ReorderListener {
+public:
+    ConstantPHReorderListener(ComputeContext& cc, const vector<Scaled14Entry>& entries, ComputeArray& scaled14Atoms) :
+            cc(cc), entries(entries), scaled14Atoms(scaled14Atoms) {
+    }
+    void execute() override {
+        if (entries.empty())
+            return;
+        const vector<int>& order = cc.getAtomIndex();
+        vector<int> invOrder(cc.getNumAtoms());
+        for (int devIdx = 0; devIdx < cc.getNumAtoms(); devIdx++)
+            invOrder[order[devIdx]] = devIdx;
+        vector<mm_int4> atomsVec(entries.size());
+        for (size_t i = 0; i < entries.size(); i++)
+            atomsVec[i] = mm_int4(entries[i].slot, invOrder[entries[i].origAtom1], invOrder[entries[i].origAtom2], 0);
+        scaled14Atoms.upload(atomsVec);
+    }
+private:
+    ComputeContext& cc;
+    const vector<Scaled14Entry>& entries;
+    ComputeArray& scaled14Atoms;
 };
 
 class CommonCalcNonbondedForceKernel::PmeIO : public CalcPmeReciprocalForceKernel::IO {
@@ -226,6 +259,34 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
         ;
     string prefix = "nonbonded"+cc.intToString(forceIndex)+"_";
 
+    // Detect ConstantPHForce in the System and collect scaled 1-4 exceptions.
+
+    const ConstantPHForce* cphForce = nullptr;
+    for (int i = 0; i < system.getNumForces(); i++) {
+        cphForce = dynamic_cast<const ConstantPHForce*>(&system.getForce(i));
+        if (cphForce != nullptr)
+            break;
+    }
+    hasConstantPH = (cphForce != nullptr);
+    map<pair<int, int>, double> scaled14ScaleMap;
+    if (hasConstantPH) {
+        cc.setHasConstantPH(true);
+        if (!cc.getElectrostaticPotential().isInitialized()) {
+            cc.getElectrostaticPotential().initialize<unsigned long long>(cc, cc.getPaddedNumAtoms(), "electrostaticPotential");
+            cc.clearBuffer(cc.getElectrostaticPotential());
+        }
+        if (!cc.getIsTitratableAtom().isInitialized()) {
+            cc.getIsTitratableAtom().initialize<int>(cc, cc.getPaddedNumAtoms(), "isTitratableAtom");
+            cc.clearBuffer(cc.getIsTitratableAtom());
+        }
+        for (int i = 0; i < cphForce->getNumScaled14Exceptions(); i++) {
+            int p1 = 0, p2 = 0;
+            double s14 = 0.0;
+            cphForce->getScaled14ExceptionParameters(i, p1, p2, s14);
+            scaled14ScaleMap[make_pair(min(p1, p2), max(p1, p2))] = s14;
+        }
+    }
+
     // Identify which exceptions are 1-4 interactions.
 
     set<int> exceptionsWithOffsets;
@@ -244,7 +305,8 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
         double chargeProd, sigma, epsilon;
         force.getExceptionParameters(i, particle1, particle2, chargeProd, sigma, epsilon);
         exclusions.push_back(pair<int, int>(particle1, particle2));
-        if (chargeProd != 0.0 || epsilon != 0.0 || exceptionsWithOffsets.find(i) != exceptionsWithOffsets.end()) {
+        bool isCpHScaled14 = (scaled14ScaleMap.find(make_pair(min(particle1, particle2), max(particle1, particle2))) != scaled14ScaleMap.end());
+        if (chargeProd != 0.0 || epsilon != 0.0 || exceptionsWithOffsets.find(i) != exceptionsWithOffsets.end() || isCpHScaled14) {
             exceptionIndex[i] = exceptions.size();
             exceptions.push_back(i);
         }
@@ -266,6 +328,30 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
             hasCoulomb = true;
         if (epsilon != 0.0)
             hasLJ = true;
+    }
+    if (hasConstantPH && !hasCoulomb) {
+        for (int t = 0; t < cphForce->getNumGroupTypes() && !hasCoulomb; t++) {
+            string name;
+            int numStates = 0;
+            vector<double> q0;
+            cphForce->getGroupTypeParameters(t, name, numStates, q0);
+            for (double q : q0)
+                if (q != 0.0) {
+                    hasCoulomb = true;
+                    break;
+                }
+            for (int s = 0; s < numStates && !hasCoulomb; s++) {
+                vector<double> qs;
+                double pka = 0.0;
+                vector<double> coeffs;
+                cphForce->getGroupTypeStateParameters(t, s, qs, pka, coeffs);
+                for (double q : qs)
+                    if (q != 0.0) {
+                        hasCoulomb = true;
+                        break;
+                    }
+            }
+        }
     }
     for (int i = 0; i < force.getNumParticleParameterOffsets(); i++) {
         string param;
@@ -330,6 +416,10 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
         paramsDefines["USE_POSQ_CHARGES"] = "1";
     if (doLJPME)
         paramsDefines["INCLUDE_LJPME_EXCEPTIONS"] = "1";
+    if (hasConstantPH)
+        paramsDefines["HAS_CONSTANT_PH"] = "1";
+    if (usePeriodic && force.getExceptionsUsePeriodicBoundaryConditions())
+        paramsDefines["EXCEPTIONS_ARE_PERIODIC"] = "1";
     if (nonbondedMethod == Ewald) {
         // Compute the Ewald parameters.
 
@@ -357,6 +447,8 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
             replacements["EXP_COEFFICIENT"] = cc.doubleToString(-1.0/(4.0*alpha*alpha));
             replacements["ONE_4PI_EPS0"] = cc.doubleToString(ONE_4PI_EPS0);
             replacements["M_PI"] = cc.doubleToString(M_PI);
+            if (hasConstantPH)
+                replacements["COMPUTE_ELECTROSTATIC_POTENTIAL"] = "1";
             ComputeProgram program = cc.compileProgram(CommonKernelSources::ewald, replacements);
             ewaldSumsKernel = program->createKernel("calculateEwaldCosSinSums");
             ewaldForcesKernel = program->createKernel("calculateEwaldForces");
@@ -419,7 +511,9 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
                 pmeDefines["USE_FIXED_POINT_CHARGE_SPREADING"] = "1";
             if (deviceIsCpu)
                 pmeDefines["DEVICE_IS_CPU"] = "1";
-            if (useCpuPme && !doLJPME && usePosqCharges) {
+            if (hasConstantPH)
+                pmeDefines["COMPUTE_ELECTROSTATIC_POTENTIAL"] = "1";
+            if (useCpuPme && !doLJPME && usePosqCharges && !hasConstantPH) {
                 // Create the CPU PME kernel.
 
                 try {
@@ -561,6 +655,9 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
         }
     }
 
+    charges.initialize(cc, cc.getPaddedNumAtoms(), cc.getUseDoublePrecision() ? sizeof(double) : sizeof(float), "charges");
+    cc.clearBuffer(charges);
+
     // Add code to subtract off the reciprocal part of excluded interactions.
 
     if ((nonbondedMethod == Ewald || nonbondedMethod == PME || nonbondedMethod == LJPME) && pmeio == NULL) {
@@ -587,6 +684,14 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
             replacements["TWO_OVER_SQRT_PI"] = cc.doubleToString(2.0/sqrt(M_PI));
             replacements["DO_LJPME"] = doLJPME ? "1" : "0";
             replacements["USE_PERIODIC"] = force.getExceptionsUsePeriodicBoundaryConditions() ? "1" : "0";
+            replacements["COMPUTE_ELECTROSTATIC_POTENTIAL"] = (hasConstantPH ? "1" : "0");
+            replacements["USE_POSQ_CHARGES"] = (usePosqCharges ? "1" : "0");
+            replacements["ONE_4PI_EPS0"] = cc.doubleToString(ONE_4PI_EPS0);
+            if (hasConstantPH) {
+                replacements["PHI_BUFFER"] = cc.getBondedUtilities().addArgument(cc.getElectrostaticPotential(), "mm_ulong");
+                if (!usePosqCharges)
+                    replacements["CHARGES"] = cc.getBondedUtilities().addArgument(charges, cc.getUseDoublePrecision() ? "double" : "float");
+            }
             if (doLJPME)
                 replacements["EWALD_DISPERSION_ALPHA"] = cc.doubleToString(dispersionAlpha);
             if (force.getIncludeDirectSpace())
@@ -597,7 +702,6 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
     // Add the interaction to the default nonbonded kernel.
 
     string source = cc.replaceStrings(CommonKernelSources::coulombLennardJones, defines);
-    charges.initialize(cc, cc.getPaddedNumAtoms(), cc.getUseDoublePrecision() ? sizeof(double) : sizeof(float), "charges");
     baseParticleParams.initialize<mm_float4>(cc, cc.getPaddedNumAtoms(), "baseParticleParams");
     baseParticleParams.upload(baseParticleParamVec);
     map<string, string> replacements;
@@ -621,6 +725,8 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
     source = cc.replaceStrings(source, replacements);
     if (force.getIncludeDirectSpace())
         cc.getNonbondedUtilities().addInteraction(useCutoff, usePeriodic, true, force.getCutoffDistance(), exclusionList, source, force.getForceGroup(), numParticles > 3000, true);
+    if (hasConstantPH)
+        cc.getNonbondedUtilities().addArgument(ComputeParameterInfo(cc.getElectrostaticPotential(), "phiBuffer", "mm_ulong", 1, false));
 
     // Initialize the exceptions.
 
@@ -628,6 +734,7 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
     int startIndex = cc.getContextIndex()*exceptions.size()/numContexts;
     int endIndex = (cc.getContextIndex()+1)*exceptions.size()/numContexts;
     int numExceptions = endIndex-startIndex;
+    scaled14Entries.clear();
     if (numExceptions > 0) {
         paramsDefines["HAS_EXCEPTIONS"] = "1";
         exceptionAtoms.resize(numExceptions);
@@ -640,8 +747,26 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
             force.getExceptionParameters(exceptions[startIndex+i], atoms[i][0], atoms[i][1], chargeProd, sigma, epsilon);
             baseExceptionParamsVec[i] = mm_float4(chargeProd, sigma, epsilon, 0);
             exceptionAtoms[i] = make_pair(atoms[i][0], atoms[i][1]);
+            if (hasConstantPH) {
+                auto s14It = scaled14ScaleMap.find(make_pair(min(atoms[i][0], atoms[i][1]), max(atoms[i][0], atoms[i][1])));
+                if (s14It != scaled14ScaleMap.end())
+                    scaled14Entries.push_back({i, atoms[i][0], atoms[i][1], s14It->second});
+            }
         }
         baseExceptionParams.upload(baseExceptionParamsVec);
+        if (!scaled14Entries.empty()) {
+            scaled14Atoms.initialize<mm_int4>(cc, scaled14Entries.size(), "scaled14Atoms");
+            scaled14Scales.initialize(cc, scaled14Entries.size(), cc.getUseDoublePrecision() ? sizeof(double) : sizeof(float), "scaled14Scales");
+            vector<mm_int4> s14AtomsVec(scaled14Entries.size());
+            vector<double> s14ScalesVec(scaled14Entries.size());
+            for (size_t i = 0; i < scaled14Entries.size(); i++) {
+                s14AtomsVec[i] = mm_int4(scaled14Entries[i].slot, scaled14Entries[i].origAtom1, scaled14Entries[i].origAtom2, 0);
+                s14ScalesVec[i] = scaled14Entries[i].coulomb14Scale;
+            }
+            scaled14Atoms.upload(s14AtomsVec);
+            scaled14Scales.upload(s14ScalesVec, true);
+            cc.addReorderListener(new ConstantPHReorderListener(cc, scaled14Entries, scaled14Atoms));
+        }
         map<string, string> replacements;
         replacements["APPLY_PERIODIC"] = (usePeriodic && force.getExceptionsUsePeriodicBoundaryConditions() ? "1" : "0");
         replacements["PARAMS"] = cc.getBondedUtilities().addArgument(exceptionParams, "float4");
@@ -705,6 +830,8 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
     }
     chargeBuffer.initialize(cc, cc.getNumThreadBlocks(), cc.getUseDoublePrecision() ? sizeof(double) : sizeof(float), "chargeBuffer");
     cc.clearBuffer(chargeBuffer);
+    totalChargeBuffer.initialize(cc, 1, cc.getUseDoublePrecision() ? sizeof(double) : sizeof(float), "totalChargeBuffer");
+    cc.clearBuffer(totalChargeBuffer);
     recomputeParams = true;
 
     // Initialize the kernel for updating parameters.
@@ -713,172 +840,309 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
     computeParamsKernel = program->createKernel("computeParameters");
     computeExclusionParamsKernel = program->createKernel("computeExclusionParameters");
     computePlasmaCorrectionKernel = program->createKernel("computePlasmaCorrection");
-    info = new ForceInfo(force);
+    if (hasConstantPH) {
+        scatterTitratableChargesKernel = program->createKernel("scatterTitratableCharges");
+        if (!scaled14Entries.empty()) {
+            updateScaled14ExceptionsKernel = program->createKernel("updateScaled14Exceptions");
+            addScaled14PotentialsKernel = program->createKernel("addScaled14Potentials");
+        }
+        addSelfAndPlasmaPotentialsKernel = program->createKernel("addSelfAndPlasmaPotentials");
+
+        cc.setUpdateNonbondedChargesFromHostCallback([this](const vector<double>& origCharges) {
+            ContextSelector selector(cc);
+            const int numAtoms = cc.getNumAtoms();
+            if ((int) origCharges.size() != numAtoms)
+                throw OpenMMException("ConstantPHForce: Charge vector size does not match NonbondedForce particle count.");
+            const vector<int>& order = cc.getAtomIndex();
+            ewaldSelfEnergy = 0.0;
+            totalCharge = 0.0;
+            const double selfScale = ONE_4PI_EPS0*alpha/sqrt(M_PI);
+            for (int devIdx = 0; devIdx < numAtoms; devIdx++) {
+                int origIdx = order[devIdx];
+                baseParticleParamVec[devIdx].x = (float) origCharges[origIdx];
+                ewaldSelfEnergy -= baseParticleParamVec[devIdx].x*baseParticleParamVec[devIdx].x*selfScale;
+                totalCharge += baseParticleParamVec[devIdx].x;
+                if (doLJPME)
+                    ewaldSelfEnergy += baseParticleParamVec[devIdx].z*pow(baseParticleParamVec[devIdx].y*dispersionAlpha, 6)/3.0;
+            }
+            baseParticleParams.upload(baseParticleParamVec);
+            if (!scaled14Entries.empty()) {
+                for (const auto& entry : scaled14Entries)
+                    baseExceptionParamsVec[entry.slot].x = (float) (entry.coulomb14Scale * origCharges[entry.origAtom1] * origCharges[entry.origAtom2]);
+                baseExceptionParams.upload(baseExceptionParamsVec);
+            }
+            recomputeParams = true;
+        });
+
+        cc.setUpdateNonbondedFromGpuTitratableChargesCallback([this](ArrayInterface& titratableAtomsDev, ArrayInterface& titratableChargesDev, int numTitratable) {
+            ContextSelector selector(cc);
+            ensureKernelsInitialized();
+            if (numTitratable > 0) {
+                scatterTitratableChargesKernel->setArg(0, numTitratable);
+                scatterTitratableChargesKernel->setArg(1, titratableAtomsDev);
+                scatterTitratableChargesKernel->setArg(2, titratableChargesDev);
+                scatterTitratableChargesKernel->execute(numTitratable);
+            }
+            if (!scaled14Entries.empty())
+                updateScaled14ExceptionsKernel->execute((int) scaled14Entries.size());
+            recomputeParams = true;
+        });
+
+        cc.setFinalizeNonbondedPhiCallback([this]() {
+            ContextSelector selector(cc);
+            ensureKernelsInitialized();
+            if (nonbondedDirectComputedThisStep && !scaled14Entries.empty()) {
+                setPeriodicBoxArgs(cc, addScaled14PotentialsKernel, 6);
+                addScaled14PotentialsKernel->execute((int) scaled14Entries.size());
+            }
+            if (nonbondedReciprocalComputedThisStep && (pmeGrid1.isInitialized() || cosSinSums.isInitialized())) {
+                Vec3 a, b, c;
+                cc.getPeriodicBoxVectors(a, b, c);
+                double volume = a[0]*b[1]*c[2];
+                double selfCoeff = -2.0*ONE_4PI_EPS0*alpha/sqrt(M_PI);
+                double plasmaFactor = -1.0/(4.0*EPSILON0*volume*alpha*alpha);
+                if (cc.getUseDoublePrecision()) {
+                    addSelfAndPlasmaPotentialsKernel->setArg(1, selfCoeff);
+                    addSelfAndPlasmaPotentialsKernel->setArg(3, plasmaFactor);
+                }
+                else {
+                    addSelfAndPlasmaPotentialsKernel->setArg(1, (float) selfCoeff);
+                    addSelfAndPlasmaPotentialsKernel->setArg(3, (float) plasmaFactor);
+                }
+                addSelfAndPlasmaPotentialsKernel->execute(cc.getNumAtoms());
+            }
+        });
+
+        if (!cc.getPendingNonbondedCharges().empty()) {
+            cc.getUpdateNonbondedChargesFromHostCallback()(cc.getPendingNonbondedCharges());
+            cc.getPendingNonbondedCharges().clear();
+        }
+    }
+    info = new ForceInfo(force, scaled14ScaleMap);
     cc.addForce(info);
+}
+
+void CommonCalcNonbondedForceKernel::ensureKernelsInitialized() {
+    if (hasInitializedKernel)
+        return;
+    hasInitializedKernel = true;
+    computeParamsKernel->addArg(cc.getEnergyBuffer());
+    computeParamsKernel->addArg();
+    computeParamsKernel->addArg(cc.getGlobalParamValues());
+    computeParamsKernel->addArg(cc.getPaddedNumAtoms());
+    computeParamsKernel->addArg(baseParticleParams);
+    computeParamsKernel->addArg(cc.getPosq());
+    computeParamsKernel->addArg(charges);
+    computeParamsKernel->addArg(sigmaEpsilon);
+    computeParamsKernel->addArg(particleParamOffsets);
+    computeParamsKernel->addArg(particleOffsetIndices);
+    computeParamsKernel->addArg(chargeBuffer);
+    if (exceptionParams.isInitialized()) {
+        computeParamsKernel->addArg((int) exceptionParams.getSize());
+        computeParamsKernel->addArg(baseExceptionParams);
+        computeParamsKernel->addArg(exceptionParams);
+        computeParamsKernel->addArg(exceptionParamOffsets);
+        computeParamsKernel->addArg(exceptionOffsetIndices);
+    }
+    if (exclusionParams.isInitialized()) {
+        computeExclusionParamsKernel->addArg(cc.getPosq());
+        computeExclusionParamsKernel->addArg(charges);
+        computeExclusionParamsKernel->addArg(sigmaEpsilon);
+        computeExclusionParamsKernel->addArg((int) exclusionParams.getSize());
+        computeExclusionParamsKernel->addArg(exclusionAtoms);
+        computeExclusionParamsKernel->addArg(exclusionParams);
+    }
+    computePlasmaCorrectionKernel->addArg(chargeBuffer);
+    computePlasmaCorrectionKernel->addArg(cc.getEnergyBuffer());
+    if (cc.getUseDoublePrecision())
+        computePlasmaCorrectionKernel->addArg(alpha);
+    else
+        computePlasmaCorrectionKernel->addArg((float) alpha);
+    computePlasmaCorrectionKernel->addArg();
+    computePlasmaCorrectionKernel->addArg();
+    computePlasmaCorrectionKernel->addArg(totalChargeBuffer);
+    if (hasConstantPH) {
+        scatterTitratableChargesKernel->addArg();
+        scatterTitratableChargesKernel->addArg();
+        scatterTitratableChargesKernel->addArg();
+        scatterTitratableChargesKernel->addArg(baseParticleParams);
+        scatterTitratableChargesKernel->addArg(cc.getPosq());
+        scatterTitratableChargesKernel->addArg(charges);
+        if (!scaled14Entries.empty()) {
+            updateScaled14ExceptionsKernel->addArg((int) scaled14Entries.size());
+            updateScaled14ExceptionsKernel->addArg(scaled14Atoms);
+            updateScaled14ExceptionsKernel->addArg(scaled14Scales);
+            updateScaled14ExceptionsKernel->addArg(cc.getPosq());
+            updateScaled14ExceptionsKernel->addArg(charges);
+            updateScaled14ExceptionsKernel->addArg(baseExceptionParams);
+            updateScaled14ExceptionsKernel->addArg(exceptionParams);
+
+            addScaled14PotentialsKernel->addArg((int) scaled14Entries.size());
+            addScaled14PotentialsKernel->addArg(scaled14Atoms);
+            addScaled14PotentialsKernel->addArg(scaled14Scales);
+            addScaled14PotentialsKernel->addArg(cc.getPosq());
+            addScaled14PotentialsKernel->addArg(charges);
+            addScaled14PotentialsKernel->addArg(cc.getElectrostaticPotential());
+            for (int i = 0; i < 5; i++)
+                addScaled14PotentialsKernel->addArg();
+        }
+        addSelfAndPlasmaPotentialsKernel->addArg(cc.getNumAtoms());
+        addSelfAndPlasmaPotentialsKernel->addArg();
+        addSelfAndPlasmaPotentialsKernel->addArg(totalChargeBuffer);
+        addSelfAndPlasmaPotentialsKernel->addArg();
+        addSelfAndPlasmaPotentialsKernel->addArg(cc.getPosq());
+        addSelfAndPlasmaPotentialsKernel->addArg(charges);
+        addSelfAndPlasmaPotentialsKernel->addArg(cc.getElectrostaticPotential());
+    }
+    if (cosSinSums.isInitialized()) {
+        ewaldSumsKernel->addArg(cc.getEnergyBuffer());
+        ewaldSumsKernel->addArg(cc.getPosq());
+        ewaldSumsKernel->addArg(cosSinSums);
+        ewaldSumsKernel->addArg();
+        ewaldForcesKernel->addArg(cc.getLongForceBuffer());
+        ewaldForcesKernel->addArg(cc.getPosq());
+        ewaldForcesKernel->addArg(cosSinSums);
+        ewaldForcesKernel->addArg();
+        if (hasConstantPH)
+            ewaldForcesKernel->addArg(cc.getElectrostaticPotential());
+    }
+    if (pmeGrid1.isInitialized()) {
+        // Create kernels for Coulomb PME.
+
+        map<string, string> replacements;
+        replacements["CHARGE"] = (usePosqCharges ? "pos.w" : "charges[atom]");
+        ComputeProgram program = cc.compileProgram(cc.replaceStrings(CommonKernelSources::pme, replacements), pmeDefines);
+        pmeGridIndexKernel = program->createKernel("findAtomGridIndex");
+        pmeSpreadChargeKernel = program->createKernel("gridSpreadCharge");
+        pmeConvolutionKernel = program->createKernel("reciprocalConvolution");
+        pmeEvalEnergyKernel = program->createKernel("gridEvaluateEnergy");
+        pmeInterpolateForceKernel = program->createKernel("gridInterpolateForce");
+        pmeGridIndexKernel->addArg(cc.getPosq());
+        pmeGridIndexKernel->addArg(pmeAtomGridIndex);
+        for (int i = 0; i < 8; i++)
+            pmeGridIndexKernel->addArg();
+        pmeSpreadChargeKernel->addArg(cc.getPosq());
+        if (useFixedPointChargeSpreading)
+            pmeSpreadChargeKernel->addArg(pmeGrid2);
+        else
+            pmeSpreadChargeKernel->addArg(pmeGrid1);
+        for (int i = 0; i < 8; i++)
+            pmeSpreadChargeKernel->addArg();
+        pmeSpreadChargeKernel->addArg(pmeAtomGridIndex);
+        pmeSpreadChargeKernel->addArg(charges);
+        pmeConvolutionKernel->addArg(pmeGrid2);
+        pmeConvolutionKernel->addArg(pmeBsplineModuliX);
+        pmeConvolutionKernel->addArg(pmeBsplineModuliY);
+        pmeConvolutionKernel->addArg(pmeBsplineModuliZ);
+        for (int i = 0; i < 3; i++)
+            pmeConvolutionKernel->addArg();
+        pmeEvalEnergyKernel->addArg(pmeGrid2);
+        if (usePmeQueue)
+            pmeEvalEnergyKernel->addArg(pmeEnergyBuffer);
+        else
+            pmeEvalEnergyKernel->addArg(cc.getEnergyBuffer());
+        pmeEvalEnergyKernel->addArg(pmeBsplineModuliX);
+        pmeEvalEnergyKernel->addArg(pmeBsplineModuliY);
+        pmeEvalEnergyKernel->addArg(pmeBsplineModuliZ);
+        for (int i = 0; i < 3; i++)
+            pmeEvalEnergyKernel->addArg();
+        pmeInterpolateForceKernel->addArg(cc.getPosq());
+        pmeInterpolateForceKernel->addArg(cc.getLongForceBuffer());
+        pmeInterpolateForceKernel->addArg(pmeGrid1);
+        for (int i = 0; i < 8; i++)
+            pmeInterpolateForceKernel->addArg();
+        pmeInterpolateForceKernel->addArg(pmeAtomGridIndex);
+        pmeInterpolateForceKernel->addArg(charges);
+        if (hasConstantPH) {
+            pmeInterpolateForceKernel->addArg(cc.getElectrostaticPotential());
+            pmeInterpolateForceKernel->addArg(cc.getIsTitratableAtom());
+        }
+        if (useFixedPointChargeSpreading) {
+            pmeFinishSpreadChargeKernel = program->createKernel("finishSpreadCharge");
+            pmeFinishSpreadChargeKernel->addArg(pmeGrid2);
+            pmeFinishSpreadChargeKernel->addArg(pmeGrid1);
+        }
+        if (usePmeQueue)
+            syncQueue->setKernel(program->createKernel("addEnergy"));
+
+        if (doLJPME) {
+            // Create kernels for LJ PME.
+
+            pmeDefines["EWALD_ALPHA"] = cc.doubleToString(dispersionAlpha);
+            pmeDefines["GRID_SIZE_X"] = cc.intToString(dispersionGridSizeX);
+            pmeDefines["GRID_SIZE_Y"] = cc.intToString(dispersionGridSizeY);
+            pmeDefines["GRID_SIZE_Z"] = cc.intToString(dispersionGridSizeZ);
+            pmeDefines["EPSILON_FACTOR"] = "1";
+            pmeDefines["RECIP_EXP_FACTOR"] = cc.doubleToString(M_PI*M_PI/(dispersionAlpha*dispersionAlpha));
+            pmeDefines["USE_LJPME"] = "1";
+            pmeDefines["CHARGE_FROM_SIGEPS"] = "1";
+            program = cc.compileProgram(CommonKernelSources::pme, pmeDefines);
+            pmeDispersionGridIndexKernel = program->createKernel("findAtomGridIndex");
+            pmeDispersionSpreadChargeKernel = program->createKernel("gridSpreadCharge");
+            pmeDispersionConvolutionKernel = program->createKernel("reciprocalConvolution");
+            pmeDispersionEvalEnergyKernel = program->createKernel("gridEvaluateEnergy");
+            pmeDispersionInterpolateForceKernel = program->createKernel("gridInterpolateForce");
+            pmeDispersionGridIndexKernel->addArg(cc.getPosq());
+            pmeDispersionGridIndexKernel->addArg(pmeAtomGridIndex);
+            for (int i = 0; i < 8; i++)
+                pmeDispersionGridIndexKernel->addArg();
+            pmeDispersionSpreadChargeKernel->addArg(cc.getPosq());
+            if (useFixedPointChargeSpreading)
+                pmeDispersionSpreadChargeKernel->addArg(pmeGrid2);
+            else
+                pmeDispersionSpreadChargeKernel->addArg(pmeGrid1);
+            for (int i = 0; i < 8; i++)
+                pmeDispersionSpreadChargeKernel->addArg();
+            pmeDispersionSpreadChargeKernel->addArg(pmeAtomGridIndex);
+            pmeDispersionSpreadChargeKernel->addArg(sigmaEpsilon);
+            pmeDispersionConvolutionKernel->addArg(pmeGrid2);
+            pmeDispersionConvolutionKernel->addArg(pmeDispersionBsplineModuliX);
+            pmeDispersionConvolutionKernel->addArg(pmeDispersionBsplineModuliY);
+            pmeDispersionConvolutionKernel->addArg(pmeDispersionBsplineModuliZ);
+            for (int i = 0; i < 3; i++)
+                pmeDispersionConvolutionKernel->addArg();
+            pmeDispersionEvalEnergyKernel->addArg(pmeGrid2);
+            if (usePmeQueue)
+                pmeDispersionEvalEnergyKernel->addArg(pmeEnergyBuffer);
+            else
+                pmeDispersionEvalEnergyKernel->addArg(cc.getEnergyBuffer());
+            pmeDispersionEvalEnergyKernel->addArg(pmeDispersionBsplineModuliX);
+            pmeDispersionEvalEnergyKernel->addArg(pmeDispersionBsplineModuliY);
+            pmeDispersionEvalEnergyKernel->addArg(pmeDispersionBsplineModuliZ);
+            for (int i = 0; i < 3; i++)
+                pmeDispersionEvalEnergyKernel->addArg();
+            pmeDispersionInterpolateForceKernel->addArg(cc.getPosq());
+            pmeDispersionInterpolateForceKernel->addArg(cc.getLongForceBuffer());
+            pmeDispersionInterpolateForceKernel->addArg(pmeGrid1);
+            for (int i = 0; i < 8; i++)
+                pmeDispersionInterpolateForceKernel->addArg();
+            pmeDispersionInterpolateForceKernel->addArg(pmeAtomGridIndex);
+            pmeDispersionInterpolateForceKernel->addArg(sigmaEpsilon);
+            if (useFixedPointChargeSpreading) {
+                pmeDispersionFinishSpreadChargeKernel = program->createKernel("finishSpreadCharge");
+                pmeDispersionFinishSpreadChargeKernel->addArg(pmeGrid2);
+                pmeDispersionFinishSpreadChargeKernel->addArg(pmeGrid1);
+            }
+        }
+    }
 }
 
 double CommonCalcNonbondedForceKernel::execute(ContextImpl& context, bool includeForces, bool includeEnergy, bool includeDirect, bool includeReciprocal) {
     ContextSelector selector(cc);
-    if (!hasInitializedKernel) {
-        hasInitializedKernel = true;
-        computeParamsKernel->addArg(cc.getEnergyBuffer());
-        computeParamsKernel->addArg();
-        computeParamsKernel->addArg(cc.getGlobalParamValues());
-        computeParamsKernel->addArg(cc.getPaddedNumAtoms());
-        computeParamsKernel->addArg(baseParticleParams);
-        computeParamsKernel->addArg(cc.getPosq());
-        computeParamsKernel->addArg(charges);
-        computeParamsKernel->addArg(sigmaEpsilon);
-        computeParamsKernel->addArg(particleParamOffsets);
-        computeParamsKernel->addArg(particleOffsetIndices);
-        computeParamsKernel->addArg(chargeBuffer);
-        if (exceptionParams.isInitialized()) {
-            computeParamsKernel->addArg((int) exceptionParams.getSize());
-            computeParamsKernel->addArg(baseExceptionParams);
-            computeParamsKernel->addArg(exceptionParams);
-            computeParamsKernel->addArg(exceptionParamOffsets);
-            computeParamsKernel->addArg(exceptionOffsetIndices);
+    ensureKernelsInitialized();
+    if (!includeDirect && !includeReciprocal)
+        return 0.0;
+    if (hasConstantPH) {
+        if (!cc.getNonbondedComputedThisStep()) {
+            cc.clearBuffer(cc.getElectrostaticPotential());
+            cc.setNonbondedComputedThisStep(true);
+            nonbondedDirectComputedThisStep = false;
+            nonbondedReciprocalComputedThisStep = false;
         }
-        if (exclusionParams.isInitialized()) {
-            computeExclusionParamsKernel->addArg(cc.getPosq());
-            computeExclusionParamsKernel->addArg(charges);
-            computeExclusionParamsKernel->addArg(sigmaEpsilon);
-            computeExclusionParamsKernel->addArg((int) exclusionParams.getSize());
-            computeExclusionParamsKernel->addArg(exclusionAtoms);
-            computeExclusionParamsKernel->addArg(exclusionParams);
-        }
-        computePlasmaCorrectionKernel->addArg(chargeBuffer);
-        computePlasmaCorrectionKernel->addArg(cc.getEnergyBuffer());
-        if (cc.getUseDoublePrecision())
-            computePlasmaCorrectionKernel->addArg(alpha);
-        else
-            computePlasmaCorrectionKernel->addArg((float) alpha);
-        computePlasmaCorrectionKernel->addArg();
-        if (cosSinSums.isInitialized()) {
-            ewaldSumsKernel->addArg(cc.getEnergyBuffer());
-            ewaldSumsKernel->addArg(cc.getPosq());
-            ewaldSumsKernel->addArg(cosSinSums);
-            ewaldSumsKernel->addArg();
-            ewaldForcesKernel->addArg(cc.getLongForceBuffer());
-            ewaldForcesKernel->addArg(cc.getPosq());
-            ewaldForcesKernel->addArg(cosSinSums);
-            ewaldForcesKernel->addArg();
-        }
-        if (pmeGrid1.isInitialized()) {
-            // Create kernels for Coulomb PME.
-
-            map<string, string> replacements;
-            replacements["CHARGE"] = (usePosqCharges ? "pos.w" : "charges[atom]");
-            ComputeProgram program = cc.compileProgram(cc.replaceStrings(CommonKernelSources::pme, replacements), pmeDefines);
-            pmeGridIndexKernel = program->createKernel("findAtomGridIndex");
-            pmeSpreadChargeKernel = program->createKernel("gridSpreadCharge");
-            pmeConvolutionKernel = program->createKernel("reciprocalConvolution");
-            pmeEvalEnergyKernel = program->createKernel("gridEvaluateEnergy");
-            pmeInterpolateForceKernel = program->createKernel("gridInterpolateForce");
-            pmeGridIndexKernel->addArg(cc.getPosq());
-            pmeGridIndexKernel->addArg(pmeAtomGridIndex);
-            for (int i = 0; i < 8; i++)
-                pmeGridIndexKernel->addArg();
-            pmeSpreadChargeKernel->addArg(cc.getPosq());
-            if (useFixedPointChargeSpreading)
-                pmeSpreadChargeKernel->addArg(pmeGrid2);
-            else
-                pmeSpreadChargeKernel->addArg(pmeGrid1);
-            for (int i = 0; i < 8; i++)
-                pmeSpreadChargeKernel->addArg();
-            pmeSpreadChargeKernel->addArg(pmeAtomGridIndex);
-            pmeSpreadChargeKernel->addArg(charges);
-            pmeConvolutionKernel->addArg(pmeGrid2);
-            pmeConvolutionKernel->addArg(pmeBsplineModuliX);
-            pmeConvolutionKernel->addArg(pmeBsplineModuliY);
-            pmeConvolutionKernel->addArg(pmeBsplineModuliZ);
-            for (int i = 0; i < 3; i++)
-                pmeConvolutionKernel->addArg();
-            pmeEvalEnergyKernel->addArg(pmeGrid2);
-            if (usePmeQueue)
-                pmeEvalEnergyKernel->addArg(pmeEnergyBuffer);
-            else
-                pmeEvalEnergyKernel->addArg(cc.getEnergyBuffer());
-            pmeEvalEnergyKernel->addArg(pmeBsplineModuliX);
-            pmeEvalEnergyKernel->addArg(pmeBsplineModuliY);
-            pmeEvalEnergyKernel->addArg(pmeBsplineModuliZ);
-            for (int i = 0; i < 3; i++)
-                pmeEvalEnergyKernel->addArg();
-            pmeInterpolateForceKernel->addArg(cc.getPosq());
-            pmeInterpolateForceKernel->addArg(cc.getLongForceBuffer());
-            pmeInterpolateForceKernel->addArg(pmeGrid1);
-            for (int i = 0; i < 8; i++)
-                pmeInterpolateForceKernel->addArg();
-            pmeInterpolateForceKernel->addArg(pmeAtomGridIndex);
-            pmeInterpolateForceKernel->addArg(charges);
-            if (useFixedPointChargeSpreading) {
-                pmeFinishSpreadChargeKernel = program->createKernel("finishSpreadCharge");
-                pmeFinishSpreadChargeKernel->addArg(pmeGrid2);
-                pmeFinishSpreadChargeKernel->addArg(pmeGrid1);
-            }
-            if (usePmeQueue)
-                syncQueue->setKernel(program->createKernel("addEnergy"));
-
-            if (doLJPME) {
-                // Create kernels for LJ PME.
-
-                pmeDefines["EWALD_ALPHA"] = cc.doubleToString(dispersionAlpha);
-                pmeDefines["GRID_SIZE_X"] = cc.intToString(dispersionGridSizeX);
-                pmeDefines["GRID_SIZE_Y"] = cc.intToString(dispersionGridSizeY);
-                pmeDefines["GRID_SIZE_Z"] = cc.intToString(dispersionGridSizeZ);
-                pmeDefines["EPSILON_FACTOR"] = "1";
-                pmeDefines["RECIP_EXP_FACTOR"] = cc.doubleToString(M_PI*M_PI/(dispersionAlpha*dispersionAlpha));
-                pmeDefines["USE_LJPME"] = "1";
-                pmeDefines["CHARGE_FROM_SIGEPS"] = "1";
-                program = cc.compileProgram(CommonKernelSources::pme, pmeDefines);
-                pmeDispersionGridIndexKernel = program->createKernel("findAtomGridIndex");
-                pmeDispersionSpreadChargeKernel = program->createKernel("gridSpreadCharge");
-                pmeDispersionConvolutionKernel = program->createKernel("reciprocalConvolution");
-                pmeDispersionEvalEnergyKernel = program->createKernel("gridEvaluateEnergy");
-                pmeDispersionInterpolateForceKernel = program->createKernel("gridInterpolateForce");
-                pmeDispersionGridIndexKernel->addArg(cc.getPosq());
-                pmeDispersionGridIndexKernel->addArg(pmeAtomGridIndex);
-                for (int i = 0; i < 8; i++)
-                    pmeDispersionGridIndexKernel->addArg();
-                pmeDispersionSpreadChargeKernel->addArg(cc.getPosq());
-                if (useFixedPointChargeSpreading)
-                    pmeDispersionSpreadChargeKernel->addArg(pmeGrid2);
-                else
-                    pmeDispersionSpreadChargeKernel->addArg(pmeGrid1);
-                for (int i = 0; i < 8; i++)
-                    pmeDispersionSpreadChargeKernel->addArg();
-                pmeDispersionSpreadChargeKernel->addArg(pmeAtomGridIndex);
-                pmeDispersionSpreadChargeKernel->addArg(sigmaEpsilon);
-                pmeDispersionConvolutionKernel->addArg(pmeGrid2);
-                pmeDispersionConvolutionKernel->addArg(pmeDispersionBsplineModuliX);
-                pmeDispersionConvolutionKernel->addArg(pmeDispersionBsplineModuliY);
-                pmeDispersionConvolutionKernel->addArg(pmeDispersionBsplineModuliZ);
-                for (int i = 0; i < 3; i++)
-                    pmeDispersionConvolutionKernel->addArg();
-                pmeDispersionEvalEnergyKernel->addArg(pmeGrid2);
-                if (usePmeQueue)
-                    pmeDispersionEvalEnergyKernel->addArg(pmeEnergyBuffer);
-                else
-                    pmeDispersionEvalEnergyKernel->addArg(cc.getEnergyBuffer());
-                pmeDispersionEvalEnergyKernel->addArg(pmeDispersionBsplineModuliX);
-                pmeDispersionEvalEnergyKernel->addArg(pmeDispersionBsplineModuliY);
-                pmeDispersionEvalEnergyKernel->addArg(pmeDispersionBsplineModuliZ);
-                for (int i = 0; i < 3; i++)
-                    pmeDispersionEvalEnergyKernel->addArg();
-                pmeDispersionInterpolateForceKernel->addArg(cc.getPosq());
-                pmeDispersionInterpolateForceKernel->addArg(cc.getLongForceBuffer());
-                pmeDispersionInterpolateForceKernel->addArg(pmeGrid1);
-                for (int i = 0; i < 8; i++)
-                    pmeDispersionInterpolateForceKernel->addArg();
-                pmeDispersionInterpolateForceKernel->addArg(pmeAtomGridIndex);
-                pmeDispersionInterpolateForceKernel->addArg(sigmaEpsilon);
-                if (useFixedPointChargeSpreading) {
-                    pmeDispersionFinishSpreadChargeKernel = program->createKernel("finishSpreadCharge");
-                    pmeDispersionFinishSpreadChargeKernel->addArg(pmeGrid2);
-                    pmeDispersionFinishSpreadChargeKernel->addArg(pmeGrid1);
-                }
-            }
-        }
+        if (includeDirect)
+            nonbondedDirectComputedThisStep = true;
+        if (includeReciprocal)
+            nonbondedReciprocalComputedThisStep = true;
     }
 
     // Update particle and exception parameters.
@@ -897,7 +1161,7 @@ double CommonCalcNonbondedForceKernel::execute(ContextImpl& context, bool includ
         double volume = a[0]*b[1]*c[2];
         energy = (double) ewaldSelfEnergy - totalCharge*totalCharge/(8*EPSILON0*volume*alpha*alpha);
     }
-    if (recomputeParams || hasOffsets) {
+    if (recomputeParams || hasOffsets || hasConstantPH) {
         computeParamsKernel->setArg(1, (int) (includeEnergy && includeReciprocal));
         computeParamsKernel->execute(cc.getNumAtoms());
         if (exclusionParams.isInitialized())
@@ -906,7 +1170,7 @@ double CommonCalcNonbondedForceKernel::execute(ContextImpl& context, bool includ
             paramsSyncEvent->enqueue();
             paramsSyncEvent->queueWait(pmeQueue);
         }
-        if (hasOffsets) {
+        if (hasOffsets || hasConstantPH) {
             // The Ewald self energy was computed in the kernel.
 
             energy = 0.0;
@@ -920,6 +1184,7 @@ double CommonCalcNonbondedForceKernel::execute(ContextImpl& context, bool includ
                     computePlasmaCorrectionKernel->setArg(3, volume);
                 else
                     computePlasmaCorrectionKernel->setArg(3, (float) volume);
+                computePlasmaCorrectionKernel->setArg(4, (int) includeEnergy);
                 computePlasmaCorrectionKernel->execute(ComputeContext::ThreadBlockSize, ComputeContext::ThreadBlockSize);
             }
         }

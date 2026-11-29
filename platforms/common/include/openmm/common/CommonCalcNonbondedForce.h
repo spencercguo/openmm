@@ -46,7 +46,8 @@ namespace OpenMM {
 class CommonCalcNonbondedForceKernel : public CalcNonbondedForceKernel {
 public:
     CommonCalcNonbondedForceKernel(std::string name, const Platform& platform, ComputeContext& cc, const System& system) : CalcNonbondedForceKernel(name, platform),
-            hasInitializedKernel(false), cc(cc), pmeio(NULL), stepsToSort(0) {
+            hasInitializedKernel(false), cc(cc), pmeio(NULL), stepsToSort(0), hasConstantPH(false),
+            nonbondedDirectComputedThisStep(false), nonbondedReciprocalComputedThisStep(false) {
     }
     ~CommonCalcNonbondedForceKernel();
     /**
@@ -117,6 +118,14 @@ private:
     class PmePostComputation;
     class SyncQueuePreComputation;
     class SyncQueuePostComputation;
+    class ConstantPHReorderListener;
+    struct Scaled14Entry {
+        int slot;
+        int origAtom1;
+        int origAtom2;
+        double coulomb14Scale;
+    };
+    void ensureKernelsInitialized();
     ComputeContext& cc;
     ForceInfo* info;
     bool hasInitializedKernel;
@@ -143,6 +152,9 @@ private:
     ComputeArray pmeAtomGridIndex;
     ComputeArray pmeEnergyBuffer;
     ComputeArray chargeBuffer;
+    ComputeArray totalChargeBuffer;
+    ComputeArray scaled14Atoms;
+    ComputeArray scaled14Scales;
     ComputeSort sort;
     ComputeQueue pmeQueue;
     ComputeEvent pmeSyncEvent, paramsSyncEvent;
@@ -151,6 +163,8 @@ private:
     PmeIO* pmeio;
     SyncQueuePostComputation* syncQueue;
     ComputeKernel computeParamsKernel, computeExclusionParamsKernel, computePlasmaCorrectionKernel;
+    ComputeKernel scatterTitratableChargesKernel, updateScaled14ExceptionsKernel;
+    ComputeKernel addScaled14PotentialsKernel, addSelfAndPlasmaPotentialsKernel;
     ComputeKernel ewaldSumsKernel, ewaldForcesKernel;
     ComputeKernel pmeGridIndexKernel, pmeDispersionGridIndexKernel;
     ComputeKernel pmeSpreadChargeKernel, pmeDispersionSpreadChargeKernel;
@@ -160,6 +174,7 @@ private:
     ComputeKernel pmeInterpolateForceKernel, pmeDispersionInterpolateForceKernel;
     std::map<std::string, std::string> pmeDefines;
     std::vector<std::pair<int, int> > exceptionAtoms;
+    std::vector<Scaled14Entry> scaled14Entries;
     std::vector<std::string> paramNames;
     std::map<std::string, int> paramIndices;
     std::map<std::string, double> paramValues;
@@ -172,6 +187,7 @@ private:
     int stepsToSort;
     bool usePmeQueue, deviceIsCpu, useFixedPointChargeSpreading, useCpuPme;
     bool hasCoulomb, hasLJ, doLJPME, usePosqCharges, recomputeParams, hasOffsets;
+    bool hasConstantPH, nonbondedDirectComputedThisStep, nonbondedReciprocalComputedThisStep;
     NonbondedMethod nonbondedMethod;
     static const int PmeOrder = 5;
 };

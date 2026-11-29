@@ -147,12 +147,14 @@ class CpuNonbondedForce {
                                  exclusions[atomIndex] contains the list of exclusions for that atom
          @param forces           force array (forces added)
          @param totalEnergy      total energy
+         @param electrostaticPotential  optional per-atom electrostatic potential dV_elec/dq_i (kJ/(mol*e))
             
          --------------------------------------------------------------------------------------- */
 
       void calculateReciprocalIxn(int numberOfAtoms, float* posq, const std::vector<Vec3>& atomCoordinates,
                                   const std::vector<std::pair<float, float> >& atomParameters, const std::vector<float> &C6params,
-                                  const std::vector<std::set<int> >& exclusions, std::vector<Vec3>& forces, double* totalEnergy) const;
+                                  const std::vector<std::set<int> >& exclusions, std::vector<Vec3>& forces, double* totalEnergy,
+                                  std::vector<double>* electrostaticPotential = nullptr) const;
       
       /**---------------------------------------------------------------------------------------
       
@@ -167,11 +169,13 @@ class CpuNonbondedForce {
          @param forces           force array (forces added)
          @param totalEnergy      total energy
          @param threads          the thread pool to use
+         @param electrostaticPotential  optional per-atom electrostatic potential dV_elec/dq_i (kJ/(mol*e))
       
          --------------------------------------------------------------------------------------- */
           
       void calculateDirectIxn(int numberOfAtoms, float* posq, const std::vector<Vec3>& atomCoordinates, const std::vector<std::pair<float, float> >& atomParameters,
-            const std::vector<float>& C6params, const std::vector<std::set<int> >& exclusions, std::vector<AlignedArray<float> >& threadForce, double* totalEnergy, ThreadPool& threads);
+            const std::vector<float>& C6params, const std::vector<std::set<int> >& exclusions, std::vector<AlignedArray<float> >& threadForce, double* totalEnergy, ThreadPool& threads,
+            std::vector<double>* electrostaticPotential = nullptr);
 
     /**
      * This routine contains the code executed by each thread.
@@ -199,6 +203,7 @@ protected:
         std::vector<float> exptermsTable, dExptermsTable;
         float ewaldDX, ewaldDXInv, erfcDXInv, exptermsDX, exptermsDXInv;
         std::vector<double> threadEnergy;
+        std::vector<std::vector<double> > threadPotential;
         // The following variables are used to make information accessible to the individual threads.
         int numberOfAtoms;
         float* posq;
@@ -208,6 +213,7 @@ protected:
         std::set<int> const* exclusions;
         std::vector<AlignedArray<float> >* threadForce;
         bool includeEnergy;
+        bool includePotential;
         float inverseRcut6;
         float inverseRcut6Expterm;
         std::atomic<int> atomicCounter, atomicCounter2;
@@ -222,10 +228,13 @@ protected:
          @param blockIndex       the index of the atom block
          @param forces           force array (forces added)
          @param totalEnergy      total energy
+         @param boxSize          the periodic box size
+         @param invBoxSize       the inverse periodic box size
+         @param electrostaticPotential  optional per-thread electrostatic potential array
             
          --------------------------------------------------------------------------------------- */
           
-      virtual void calculateBlockIxn(int blockIndex, float* forces, double* totalEnergy, const fvec4& boxSize, const fvec4& invBoxSize) = 0;
+      virtual void calculateBlockIxn(int blockIndex, float* forces, double* totalEnergy, const fvec4& boxSize, const fvec4& invBoxSize, double* electrostaticPotential = nullptr) = 0;
             
       /**---------------------------------------------------------------------------------------
       
@@ -234,10 +243,13 @@ protected:
          @param blockIndex       the index of the atom block
          @param forces           force array (forces added)
          @param totalEnergy      total energy
+         @param boxSize          the periodic box size
+         @param invBoxSize       the inverse periodic box size
+         @param electrostaticPotential  optional per-thread electrostatic potential array
             
          --------------------------------------------------------------------------------------- */
           
-      virtual void calculateBlockEwaldIxn(int blockIndex, float* forces, double* totalEnergy, const fvec4& boxSize, const fvec4& invBoxSize) = 0;
+      virtual void calculateBlockEwaldIxn(int blockIndex, float* forces, double* totalEnergy, const fvec4& boxSize, const fvec4& invBoxSize, double* electrostaticPotential = nullptr) = 0;
 
       /**
        * Compute the displacement and squared distance between two points, optionally using

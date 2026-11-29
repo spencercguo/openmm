@@ -32,12 +32,14 @@
 #include "ReferenceBondForce.h"
 #include "ReferenceConstantPotential14.h"
 #include "ReferenceConstraints.h"
+#include "ReferenceForce.h"
 #include "ReferenceKernelFactory.h"
 #include "ReferenceKernels.h"
 #include "ReferenceLJCoulomb14.h"
 #include "ReferenceProperDihedralBond.h"
 #include "ReferenceRbDihedralBond.h"
 #include "ReferenceTabulatedFunction.h"
+#include "openmm/ConstantPHForce.h"
 #include "openmm/Context.h"
 #include "openmm/OpenMMException.h"
 #include "openmm/Vec3.h"
@@ -466,7 +468,8 @@ void CpuCalcRBTorsionForceKernel::copyParametersToContext(ContextImpl& context, 
 
 class CpuCalcNonbondedForceKernel::PmeIO : public CalcPmeReciprocalForceKernel::IO {
 public:
-    PmeIO(float* posq, float* force, int numParticles) : posq(posq), force(force), numParticles(numParticles) {
+    PmeIO(float* posq, float* force, int numParticles, double* electrostaticPotential = nullptr) :
+            posq(posq), force(force), numParticles(numParticles), electrostaticPotential(electrostaticPotential) {
     }
     float* getPosq() {
         return posq;
@@ -479,17 +482,22 @@ public:
         }
     }
     void setChargeDerivatives(float* derivatives) {
+        if (electrostaticPotential != nullptr) {
+            for (int i = 0; i < numParticles; i++)
+                electrostaticPotential[i] += static_cast<double>(derivatives[i]);
+        }
     }
 private:
     float* posq;
     float* force;
     int numParticles;
+    double* electrostaticPotential;
 };
 
 CpuNonbondedForce* createCpuNonbondedForceVec(const CpuNeighborList& neighbors);
 
-CpuCalcNonbondedForceKernel::CpuCalcNonbondedForceKernel(string name, const Platform& platform, CpuPlatform::PlatformData& data) : CalcNonbondedForceKernel(name, platform),
-        data(data), hasInitializedPme(false), hasInitializedDispersionPme(false), nonbonded(NULL) {
+CpuCalcNonbondedForceKernel::CpuCalcNonbondedForceKernel(string name, const Platform& platform, CpuPlatform::PlatformData& data, ReferencePlatform::PlatformData& refdata) : CalcNonbondedForceKernel(name, platform),
+        data(data), refdata(refdata), hasInitializedPme(false), hasInitializedDispersionPme(false), nonbonded(NULL) {
 }
 
 CpuCalcNonbondedForceKernel::~CpuCalcNonbondedForceKernel() {
@@ -500,6 +508,25 @@ CpuCalcNonbondedForceKernel::~CpuCalcNonbondedForceKernel() {
 void CpuCalcNonbondedForceKernel::initialize(const System& system, const NonbondedForce& force) {
     chargePosqIndex = data.requestPosqIndex();
     ljPosqIndex = data.requestPosqIndex();
+
+    // Check if ConstantPHForce is present in the System.
+
+    const ConstantPHForce* cphForce = nullptr;
+    for (int i = 0; i < system.getNumForces(); i++) {
+        cphForce = dynamic_cast<const ConstantPHForce*>(&system.getForce(i));
+        if (cphForce != nullptr)
+            break;
+    }
+    map<pair<int, int>, double> scaled14ScaleMap;
+    if (cphForce != nullptr) {
+        for (int i = 0; i < cphForce->getNumScaled14Exceptions(); i++) {
+            int p1 = 0, p2 = 0;
+            double s14 = 0.0;
+            cphForce->getScaled14ExceptionParameters(i, p1, p2, s14);
+            scaled14ScaleMap[make_pair(min(p1, p2), max(p1, p2))] = s14;
+        }
+    }
+    scaled14Entries.clear();
 
     // Identify which exceptions are 1-4 interactions.
 
@@ -520,9 +547,14 @@ void CpuCalcNonbondedForceKernel::initialize(const System& system, const Nonbond
         force.getExceptionParameters(i, particle1, particle2, chargeProd, sigma, epsilon);
         exclusions[particle1].insert(particle2);
         exclusions[particle2].insert(particle1);
-        if (chargeProd != 0.0 || epsilon != 0.0 || exceptionsWithOffsets.find(i) != exceptionsWithOffsets.end()) {
-            nb14Index[i] = nb14s.size();
+        auto s14It = scaled14ScaleMap.find(make_pair(min(particle1, particle2), max(particle1, particle2)));
+        const bool isCpHScaled14 = (s14It != scaled14ScaleMap.end());
+        if (chargeProd != 0.0 || epsilon != 0.0 || exceptionsWithOffsets.find(i) != exceptionsWithOffsets.end() || isCpHScaled14) {
+            const int idx14 = static_cast<int>(nb14s.size());
+            nb14Index[i] = idx14;
             nb14s.push_back(i);
+            if (isCpHScaled14)
+                scaled14Entries.push_back({idx14, particle1, particle2, s14It->second});
         }
     }
 
@@ -533,6 +565,7 @@ void CpuCalcNonbondedForceKernel::initialize(const System& system, const Nonbond
     bonded14ParamArray.resize(num14, vector<double>(3));
     particleParams.resize(numParticles);
     charges.resize(numParticles);
+    doubleCharges.resize(numParticles, 0.0);
     C6params.resize(numParticles);
     baseParticleParams.resize(numParticles);
     for (int i = 0; i < numParticles; ++i)
@@ -629,6 +662,51 @@ void CpuCalcNonbondedForceKernel::initialize(const System& system, const Nonbond
         dispersionCoefficient = 0.0;
     data.isPeriodic |= (nonbondedMethod == CutoffPeriodic || nonbondedMethod == Ewald || nonbondedMethod == PME || nonbondedMethod == LJPME);
     nonbonded = createCpuNonbondedForceVec(*data.neighborList);
+
+    if (cphForce != nullptr) {
+        refdata.updateNonbondedChargesCallback = [this](const vector<double>& newCharges) {
+            if (static_cast<int>(newCharges.size()) != numParticles)
+                throw OpenMMException("ConstantPHForce: Charge vector size does not match NonbondedForce particle count.");
+            double sumSquaredCharges = 0.0;
+            totalCharge = 0.0;
+            for (int i = 0; i < numParticles; ++i) {
+                baseParticleParams[i][0] = newCharges[i];
+                double charge = newCharges[i];
+                if (hasParticleOffsets) {
+                    for (auto& offset : particleParamOffsets[i])
+                        charge += paramValues[get<3>(offset)] * get<0>(offset);
+                }
+                doubleCharges[i] = charge;
+                charges[i] = static_cast<float>(charge);
+                sumSquaredCharges += charge * charge;
+                totalCharge += charge;
+            }
+            for (const auto& entry : scaled14Entries) {
+                const double qProd = entry.coulomb14Scale * newCharges[entry.particle1] * newCharges[entry.particle2];
+                baseExceptionParams[entry.bonded14Index][0] = qProd;
+                double effectiveQProd = qProd;
+                if (hasExceptionOffsets) {
+                    for (auto& offset : exceptionParamOffsets[entry.bonded14Index])
+                        effectiveQProd += paramValues[get<3>(offset)] * get<0>(offset);
+                }
+                bonded14ParamArray[entry.bonded14Index][2] = effectiveQProd;
+            }
+            if (nonbondedMethod == Ewald || nonbondedMethod == PME || nonbondedMethod == LJPME) {
+                ewaldSelfEnergy = -ONE_4PI_EPS0 * ewaldAlpha * sumSquaredCharges / sqrt(M_PI);
+                if (nonbondedMethod == LJPME && hasInitializedPme) {
+                    for (int atom = 0; atom < numParticles; ++atom)
+                        ewaldSelfEnergy += pow(ewaldDispersionAlpha, 6.0) * C6params[atom] * C6params[atom] / 12.0;
+                }
+            }
+            else
+                ewaldSelfEnergy = 0.0;
+            chargePosqIndex = data.requestPosqIndex();
+        };
+        if (!refdata.pendingNonbondedCharges.empty()) {
+            refdata.updateNonbondedChargesCallback(refdata.pendingNonbondedCharges);
+            refdata.pendingNonbondedCharges.clear();
+        }
+    }
 }
 
 double CpuCalcNonbondedForceKernel::execute(ContextImpl& context, bool includeForces, bool includeEnergy, bool includeDirect, bool includeReciprocal) {
@@ -636,6 +714,12 @@ double CpuCalcNonbondedForceKernel::execute(ContextImpl& context, bool includeFo
         hasInitializedPme = true;
         useOptimizedPme = false;
         computeParameters(context, false);
+        vector<int> pmeIndices;
+        if (refdata.hasConstantPH) {
+            pmeIndices.resize(numParticles);
+            for (int i = 0; i < numParticles; ++i)
+                pmeIndices[i] = i;
+        }
         if (nonbondedMethod == PME) {
             // If available, use the optimized PME implementation.
 
@@ -644,7 +728,7 @@ double CpuCalcNonbondedForceKernel::execute(ContextImpl& context, bool includeFo
             useOptimizedPme = getPlatform().supportsKernels(kernelNames);
             if (useOptimizedPme) {
                 optimizedPme = getPlatform().createKernel(CalcPmeReciprocalForceKernel::Name(), context);
-                optimizedPme.getAs<CalcPmeReciprocalForceKernel>().initialize(gridSize[0], gridSize[1], gridSize[2], numParticles, {}, ewaldAlpha, data.deterministicForces);
+                optimizedPme.getAs<CalcPmeReciprocalForceKernel>().initialize(gridSize[0], gridSize[1], gridSize[2], numParticles, pmeIndices, ewaldAlpha, data.deterministicForces);
             }
         }
         if (nonbondedMethod == LJPME) {
@@ -656,7 +740,7 @@ double CpuCalcNonbondedForceKernel::execute(ContextImpl& context, bool includeFo
             useOptimizedPme = getPlatform().supportsKernels(kernelNames);
             if (useOptimizedPme) {
                 optimizedPme = getPlatform().createKernel(CalcPmeReciprocalForceKernel::Name(), context);
-                optimizedPme.getAs<CalcPmeReciprocalForceKernel>().initialize(gridSize[0], gridSize[1], gridSize[2], numParticles, {}, ewaldAlpha, data.deterministicForces);
+                optimizedPme.getAs<CalcPmeReciprocalForceKernel>().initialize(gridSize[0], gridSize[1], gridSize[2], numParticles, pmeIndices, ewaldAlpha, data.deterministicForces);
                 optimizedDispersionPme = getPlatform().createKernel(CalcDispersionPmeReciprocalForceKernel::Name(), context);
                 optimizedDispersionPme.getAs<CalcDispersionPmeReciprocalForceKernel>().initialize(dispersionGridSize[0], dispersionGridSize[1],
                                                                                                   dispersionGridSize[2], numParticles, ewaldDispersionAlpha, data.deterministicForces);
@@ -693,14 +777,24 @@ double CpuCalcNonbondedForceKernel::execute(ContextImpl& context, bool includeFo
         nonbonded->setUsePME(ewaldAlpha, gridSize);
         nonbonded->setUseLJPME(ewaldDispersionAlpha, dispersionGridSize);
     }
+    vector<double>* electrostaticPotentialPtr = nullptr;
+    if (refdata.hasConstantPH && (includeDirect || includeReciprocal)) {
+        if (!refdata.nonbondedComputedThisStep) {
+            fill(refdata.electrostaticPotential.begin(), refdata.electrostaticPotential.end(), 0.0);
+            refdata.nonbondedComputedThisStep = true;
+        }
+        electrostaticPotentialPtr = &refdata.electrostaticPotential;
+    }
     double nonbondedEnergy = 0;
     if (includeDirect)
-        nonbonded->calculateDirectIxn(numParticles, &posq[0], posData, particleParams, C6params, exclusions, data.threadForce, includeEnergy ? &nonbondedEnergy : NULL, data.threads);
+        nonbonded->calculateDirectIxn(numParticles, &posq[0], posData, particleParams, C6params, exclusions, data.threadForce, includeEnergy ? &nonbondedEnergy : NULL, data.threads, electrostaticPotentialPtr);
     if (includeReciprocal) {
         if (useOptimizedPme) {
-            PmeIO io(&posq[0], &data.threadForce[0][0], numParticles);
+            PmeIO io(&posq[0], &data.threadForce[0][0], numParticles,
+                     electrostaticPotentialPtr != nullptr ? electrostaticPotentialPtr->data() : nullptr);
             Vec3 periodicBoxVectors[3] = {boxVectors[0], boxVectors[1], boxVectors[2]};
-            optimizedPme.getAs<CalcPmeReciprocalForceKernel>().beginComputation(io, periodicBoxVectors, includeEnergy, true, false);
+            const bool computeChargeDerivs = (electrostaticPotentialPtr != nullptr && numParticles > 0);
+            optimizedPme.getAs<CalcPmeReciprocalForceKernel>().beginComputation(io, periodicBoxVectors, includeEnergy, true, computeChargeDerivs);
             nonbondedEnergy += optimizedPme.getAs<CalcPmeReciprocalForceKernel>().finishComputation(io);
             if (nonbondedMethod == LJPME) {
                 copyChargesToPosq(context, C6params, ljPosqIndex);
@@ -709,12 +803,18 @@ double CpuCalcNonbondedForceKernel::execute(ContextImpl& context, bool includeFo
             }
         }
         else
-            nonbonded->calculateReciprocalIxn(numParticles, &posq[0], posData, particleParams, C6params, exclusions, forceData, includeEnergy ? &nonbondedEnergy : NULL);
+            nonbonded->calculateReciprocalIxn(numParticles, &posq[0], posData, particleParams, C6params, exclusions, forceData, includeEnergy ? &nonbondedEnergy : NULL, electrostaticPotentialPtr);
         if (ewald || pme || ljpme) {
             // Add the correction for the neutralizing plasma.
 
             double volume = boxVectors[0][0]*boxVectors[1][1]*boxVectors[2][2];
             energy -= totalCharge*totalCharge/(8*EPSILON0*volume*ewaldAlpha*ewaldAlpha);
+            if (electrostaticPotentialPtr != nullptr) {
+                const double selfCoeff = -2.0 * ONE_4PI_EPS0 * ewaldAlpha / sqrt(M_PI);
+                const double plasmaCoeff = -totalCharge / (4.0 * EPSILON0 * volume * ewaldAlpha * ewaldAlpha);
+                for (int i = 0; i < numParticles; ++i)
+                    (*electrostaticPotentialPtr)[i] += selfCoeff * doubleCharges[i] + plasmaCoeff;
+            }
         }
     }
     energy += nonbondedEnergy;
@@ -725,6 +825,22 @@ double CpuCalcNonbondedForceKernel::execute(ContextImpl& context, bool includeFo
             nonbonded14.setPeriodic(boxVectors);
         }
         bondForce.calculateForce(posData, bonded14ParamArray, forceData, includeEnergy ? &energy : NULL, nonbonded14);
+        if (electrostaticPotentialPtr != nullptr && !scaled14Entries.empty()) {
+            Vec3* boxVectors = exceptionsArePeriodic ? extractBoxVectors(context) : nullptr;
+            for (const auto& entry : scaled14Entries) {
+                double deltaR[ReferenceForce::LastDeltaRIndex];
+                if (exceptionsArePeriodic)
+                    ReferenceForce::getDeltaRPeriodic(posData[entry.particle2], posData[entry.particle1], boxVectors, deltaR);
+                else
+                    ReferenceForce::getDeltaR(posData[entry.particle2], posData[entry.particle1], deltaR);
+                const double invR = 1.0 / deltaR[ReferenceForce::RIndex];
+                const double pref = ONE_4PI_EPS0 * entry.coulomb14Scale * invR;
+                const double q1 = doubleCharges[entry.particle1];
+                const double q2 = doubleCharges[entry.particle2];
+                (*electrostaticPotentialPtr)[entry.particle1] += pref * q2;
+                (*electrostaticPotentialPtr)[entry.particle2] += pref * q1;
+            }
+        }
         if (data.isPeriodic && nonbondedMethod != LJPME)
             energy += dispersionCoefficient/(boxVectors[0][0]*boxVectors[1][1]*boxVectors[2][2]);
     }
@@ -858,6 +974,7 @@ void CpuCalcNonbondedForceKernel::computeParameters(ContextImpl& context, bool o
                 sigma += value*get<1>(offset);
                 epsilon += value*get<2>(offset);
             }
+            doubleCharges[i] = charge;
             charges[i] = (float) charge;
             particleParams[i] = make_pair((float) (0.5*sigma), (float) (2.0*sqrt(epsilon)));
             C6params[i] = 8.0*pow(particleParams[i].first, 3.0) * particleParams[i].second;

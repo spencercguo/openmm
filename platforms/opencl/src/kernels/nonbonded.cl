@@ -31,6 +31,9 @@ __kernel void computeNonbonded(
     mixed energy = 0;
     INIT_DERIVATIVES
     __local AtomData localData[FORCE_WORK_GROUP_SIZE];
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+    __local real localPhi[FORCE_WORK_GROUP_SIZE];
+#endif
 
     // First loop: process tiles that contain exclusions.
 
@@ -41,6 +44,9 @@ __kernel void computeNonbonded(
         const unsigned int x = tileIndices.x;
         const unsigned int y = tileIndices.y;
         real4 force = 0;
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+        real phi1 = 0;
+#endif
         unsigned int atom1 = x*TILE_SIZE + tgx;
         real4 posq1 = posq[atom1];
         LOAD_ATOM1_PARAMETERS
@@ -75,6 +81,10 @@ __kernel void computeNonbonded(
                 real4 dEdR1 = (real4) 0;
                 real4 dEdR2 = (real4) 0;
 #endif
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+                real dPhi1 = 0;
+                real dPhi2 = 0;
+#endif
 #ifdef USE_EXCLUSIONS
                 bool isExcluded = (atom1 >= NUM_ATOMS || atom2 >= NUM_ATOMS || !(excl & 0x1));
 #endif
@@ -82,6 +92,9 @@ __kernel void computeNonbonded(
                 const real interactionScale = 0.5f;
                 COMPUTE_INTERACTION
                 energy += 0.5f*tempEnergy;
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+                phi1 += dPhi1;
+#endif
 #ifdef INCLUDE_FORCES
 #ifdef USE_SYMMETRIC
                 force.xyz -= delta.xyz*dEdR;
@@ -108,6 +121,9 @@ __kernel void computeNonbonded(
             localData[localAtomIndex].fx = 0;
             localData[localAtomIndex].fy = 0;
             localData[localAtomIndex].fz = 0;
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+            localPhi[localAtomIndex] = 0;
+#endif
             SYNC_WARPS;
 #ifdef USE_EXCLUSIONS
             excl = (excl >> tgx) | (excl << (TILE_SIZE - tgx));
@@ -134,6 +150,10 @@ __kernel void computeNonbonded(
                     real4 dEdR1 = (real4) 0;
                     real4 dEdR2 = (real4) 0;
 #endif
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+                    real dPhi1 = 0;
+                    real dPhi2 = 0;
+#endif
 #ifdef USE_EXCLUSIONS
                     bool isExcluded = (atom1 >= NUM_ATOMS || atom2 >= NUM_ATOMS || !(excl & 0x1));
 #endif
@@ -141,6 +161,10 @@ __kernel void computeNonbonded(
                     const real interactionScale = 1.0f;
                     COMPUTE_INTERACTION
                     energy += tempEnergy;
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+                    phi1 += dPhi1;
+                    localPhi[tbx+tj] += dPhi2;
+#endif
 #ifdef INCLUDE_FORCES
 #ifdef USE_SYMMETRIC
                     delta.xyz *= dEdR;
@@ -180,6 +204,12 @@ __kernel void computeNonbonded(
             ATOMIC_ADD(&forceBuffers[offset+2*PADDED_NUM_ATOMS], (mm_ulong) realToFixedPoint(localData[get_local_id(0)].fz));
         }
 #endif
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+        if (phi1 != 0)
+            ATOMIC_ADD(&phiBuffer[x*TILE_SIZE + tgx], (mm_ulong) realToFixedPoint(phi1));
+        if (x != y && localPhi[get_local_id(0)] != 0)
+            ATOMIC_ADD(&phiBuffer[y*TILE_SIZE + tgx], (mm_ulong) realToFixedPoint(localPhi[get_local_id(0)]));
+#endif
     }
 
     // Second loop: tiles without exclusions, either from the neighbor list (with cutoff) or just enumerating all
@@ -204,6 +234,9 @@ __kernel void computeNonbonded(
     while (pos < end) {
         const bool hasExclusions = false;
         real4 force = 0;
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+        real phi1 = 0;
+#endif
         bool includeTile = true;
 
         // Extract the coordinates of this tile.
@@ -266,12 +299,18 @@ __kernel void computeNonbonded(
                 localData[localAtomIndex].fx = 0;
                 localData[localAtomIndex].fy = 0;
                 localData[localAtomIndex].fz = 0;
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+                localPhi[localAtomIndex] = 0;
+#endif
             }
             else {
                 localData[localAtomIndex].x = 0;
                 localData[localAtomIndex].y = 0;
                 localData[localAtomIndex].z = 0;
                 CLEAR_LOCAL_PARAMETERS
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+                localPhi[localAtomIndex] = 0;
+#endif
             }
             SYNC_WARPS;
 #ifdef USE_PERIODIC
@@ -302,6 +341,10 @@ __kernel void computeNonbonded(
                         real4 dEdR1 = (real4) 0;
                         real4 dEdR2 = (real4) 0;
 #endif
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+                        real dPhi1 = 0;
+                        real dPhi2 = 0;
+#endif
 #ifdef USE_EXCLUSIONS
                         bool isExcluded = (atom1 >= NUM_ATOMS || atom2 >= NUM_ATOMS);
 #endif
@@ -309,6 +352,10 @@ __kernel void computeNonbonded(
                         const real interactionScale = 1.0f;
                         COMPUTE_INTERACTION
                         energy += tempEnergy;
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+                        phi1 += dPhi1;
+                        localPhi[tbx+tj] += dPhi2;
+#endif
 #ifdef INCLUDE_FORCES
 #ifdef USE_SYMMETRIC
                         delta.xyz *= dEdR;
@@ -357,6 +404,10 @@ __kernel void computeNonbonded(
                         real4 dEdR1 = (real4) 0;
                         real4 dEdR2 = (real4) 0;
 #endif
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+                        real dPhi1 = 0;
+                        real dPhi2 = 0;
+#endif
 #ifdef USE_EXCLUSIONS
                         bool isExcluded = (atom1 >= NUM_ATOMS || atom2 >= NUM_ATOMS);
 #endif
@@ -364,6 +415,10 @@ __kernel void computeNonbonded(
                         const real interactionScale = 1.0f;
                         COMPUTE_INTERACTION
                         energy += tempEnergy;
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+                        phi1 += dPhi1;
+                        localPhi[tbx+tj] += dPhi2;
+#endif
 #ifdef INCLUDE_FORCES
 #ifdef USE_SYMMETRIC
                         delta.xyz *= dEdR;
@@ -402,6 +457,17 @@ __kernel void computeNonbonded(
                 ATOMIC_ADD(&forceBuffers[atom2+PADDED_NUM_ATOMS], (mm_ulong) realToFixedPoint(localData[get_local_id(0)].fy));
                 ATOMIC_ADD(&forceBuffers[atom2+2*PADDED_NUM_ATOMS], (mm_ulong) realToFixedPoint(localData[get_local_id(0)].fz));
             }
+#endif
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+            if (phi1 != 0)
+                ATOMIC_ADD(&phiBuffer[atom1], (mm_ulong) realToFixedPoint(phi1));
+#ifdef USE_NEIGHBOR_LIST
+            unsigned int phiAtom2 = atomIndices[get_local_id(0)];
+#else
+            unsigned int phiAtom2 = y*TILE_SIZE + tgx;
+#endif
+            if (phiAtom2 < PADDED_NUM_ATOMS && localPhi[get_local_id(0)] != 0)
+                ATOMIC_ADD(&phiBuffer[phiAtom2], (mm_ulong) realToFixedPoint(localPhi[get_local_id(0)]));
 #endif
         }
         pos++;

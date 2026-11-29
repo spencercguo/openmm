@@ -46,6 +46,7 @@ void CudaCalcForcesAndEnergyKernel::initialize(const System& system) {
 
 void CudaCalcForcesAndEnergyKernel::beginComputation(ContextImpl& context, bool includeForces, bool includeEnergy, int groups) {
     cu.setForcesValid(true);
+    cu.resetConstantPHStepFlags();
     ContextSelector selector(cu);
     cu.clearAutoclearBuffers();
     cu.updateGlobalParamValues();
@@ -66,6 +67,7 @@ double CudaCalcForcesAndEnergyKernel::finishComputation(ContextImpl& context, bo
     double sum = 0.0;
     for (auto computation : cu.getPostComputations())
         sum += computation->computeForceAndEnergy(includeForces, includeEnergy, groups);
+    cu.finalizeConstantPH();
     cu.getIntegrationUtilities().distributeForcesFromVirtualSites();
     if (includeEnergy)
         sum += cu.reduceEnergy();

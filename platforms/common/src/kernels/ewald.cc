@@ -50,12 +50,19 @@ KERNEL void calculateEwaldCosSinSums(GLOBAL mixed* RESTRICT energyBuffer, GLOBAL
  * previous routine.
  */
 
-KERNEL void calculateEwaldForces(GLOBAL mm_long* RESTRICT forceBuffers, GLOBAL const real4* RESTRICT posq, GLOBAL const real2* RESTRICT cosSinSum, real4 periodicBoxSize) {
+KERNEL void calculateEwaldForces(GLOBAL mm_long* RESTRICT forceBuffers, GLOBAL const real4* RESTRICT posq, GLOBAL const real2* RESTRICT cosSinSum, real4 periodicBoxSize
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+        , GLOBAL mm_ulong* RESTRICT phiBuffer
+#endif
+        ) {
     unsigned int atom = GLOBAL_ID;
     real3 reciprocalBoxSize = make_real3(2*M_PI/periodicBoxSize.x, 2*M_PI/periodicBoxSize.y, 2*M_PI/periodicBoxSize.z);
     real reciprocalCoefficient = ONE_4PI_EPS0*4*M_PI/(periodicBoxSize.x*periodicBoxSize.y*periodicBoxSize.z);
     while (atom < NUM_ATOMS) {
         real3 force = make_real3(0);
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+        real phi = 0;
+#endif
         real4 apos = posq[atom];
 
         // Loop over all wave vectors.
@@ -81,6 +88,9 @@ KERNEL void calculateEwaldForces(GLOBAL mm_long* RESTRICT forceBuffers, GLOBAL c
                     force.x += dEdR*kx;
                     force.y += dEdR*ky;
                     force.z += dEdR*kz;
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+                    phi += 2*reciprocalCoefficient*ak*(sum.x*structureFactor.x + sum.y*structureFactor.y);
+#endif
                     lowrz = 1 - KMAX_Z;
                 }
                 lowry = 1 - KMAX_Y;
@@ -92,6 +102,10 @@ KERNEL void calculateEwaldForces(GLOBAL mm_long* RESTRICT forceBuffers, GLOBAL c
         forceBuffers[atom] += realToFixedPoint(force.x);
         forceBuffers[atom+PADDED_NUM_ATOMS] += realToFixedPoint(force.y);
         forceBuffers[atom+2*PADDED_NUM_ATOMS] += realToFixedPoint(force.z);
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+        if (phi != 0)
+            ATOMIC_ADD(&phiBuffer[atom], (mm_ulong) realToFixedPoint(phi));
+#endif
         atom += GLOBAL_SIZE;
     }
 }

@@ -45,7 +45,8 @@ const int ComputeContext::ThreadBlockSize = 64;
 const int ComputeContext::TileSize = 32;
 
 ComputeContext::ComputeContext(const System& system) : system(system), time(0.0), stepCount(0), computeForceCount(0), stepsSinceReorder(99999),
-        forceNextReorder(false), atomsWereReordered(false), forcesValid(false), hasInitializedGlobals(false), hasAssignedPosqCharges(false) {
+        forceNextReorder(false), atomsWereReordered(false), forcesValid(false), hasInitializedGlobals(false), hasAssignedPosqCharges(false),
+        hasConstantPH(false), nonbondedComputedThisStep(false), constantPHComputedThisStep(false), constantPHIncludeEnergy(false) {
     workThread = new WorkThread();
 }
 
@@ -1062,4 +1063,19 @@ void ComputeContext::WorkThread::flush() {
         threwException = false;
         throw stashedException;
     }
+}
+
+void ComputeContext::resetConstantPHStepFlags() {
+    nonbondedComputedThisStep = false;
+    constantPHComputedThisStep = false;
+    constantPHIncludeEnergy = false;
+}
+
+void ComputeContext::finalizeConstantPH() {
+    if (!hasConstantPH)
+        return;
+    if (nonbondedComputedThisStep && finalizeNonbondedPhiCallback)
+        finalizeNonbondedPhiCallback();
+    if ((nonbondedComputedThisStep || constantPHComputedThisStep) && finalizeConstantPHPostPmeCallback)
+        finalizeConstantPHPostPmeCallback();
 }

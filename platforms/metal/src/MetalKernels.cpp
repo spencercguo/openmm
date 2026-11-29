@@ -34,6 +34,7 @@ void MetalCalcForcesAndEnergyKernel::initialize(const System& system) {
 
 void MetalCalcForcesAndEnergyKernel::beginComputation(ContextImpl& context, bool includeForces, bool includeEnergy, int groups) {
     mc.setForcesValid(true);
+    mc.resetConstantPHStepFlags();
     mc.clearAutoclearBuffers();
     mc.updateGlobalParamValues();
     for (auto computation : mc.getPreComputations())
@@ -52,6 +53,7 @@ double MetalCalcForcesAndEnergyKernel::finishComputation(ContextImpl& context, b
     double sum = 0.0;
     for (auto computation : mc.getPostComputations())
         sum += computation->computeForceAndEnergy(includeForces, includeEnergy, groups);
+    mc.finalizeConstantPH();
     mc.getIntegrationUtilities().distributeForcesFromVirtualSites();
     if (includeEnergy)
         sum += mc.reduceEnergy();

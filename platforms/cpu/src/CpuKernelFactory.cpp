@@ -49,7 +49,7 @@ KernelImpl* CpuKernelFactory::createKernelImpl(std::string name, const Platform&
     if (name == CalcRBTorsionForceKernel::Name())
         return new CpuCalcRBTorsionForceKernel(name, platform, data);
     if (name == CalcNonbondedForceKernel::Name())
-        return new CpuCalcNonbondedForceKernel(name, platform, data);
+        return new CpuCalcNonbondedForceKernel(name, platform, data, refdata);
     if (name == CalcConstantPotentialForceKernel::Name())
         return new CpuCalcConstantPotentialForceKernel(name, platform, data);
     if (name == CalcCustomNonbondedForceKernel::Name())

@@ -12,6 +12,13 @@ DEVICE void saveSingleForce(int atom, real3 force, GLOBAL mm_ulong* forceBuffers
         ATOMIC_ADD(&forceBuffers[atom+2*PADDED_NUM_ATOMS], static_cast<mm_ulong>(realToFixedPoint(force.z)));
 }
 
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+DEVICE void saveSinglePhi(int atom, real phi, GLOBAL mm_ulong* phiBuffer) {
+    if (phi != 0)
+        ATOMIC_ADD(&phiBuffer[atom], static_cast<mm_ulong>(realToFixedPoint(phi)));
+}
+#endif
+
 /**
  * Compute nonbonded interactions. The kernel is separated into two parts,
  * tiles with exclusions and tiles without exclusions. It relies heavily on
@@ -88,6 +95,9 @@ KERNEL void computeNonbonded(
     INIT_DERIVATIVES
     LOCAL real4 localPosq[THREAD_BLOCK_SIZE];
     LOCAL real3 localForce[THREAD_BLOCK_SIZE];
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+    LOCAL real localPhi[THREAD_BLOCK_SIZE];
+#endif
 
     // First loop: process tiles that contain exclusions.
 
@@ -98,6 +108,9 @@ KERNEL void computeNonbonded(
         const unsigned int x = tileIndices.x;
         const unsigned int y = tileIndices.y;
         real3 force = make_real3(0);
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+        real phi1 = 0.0f;
+#endif
         unsigned int atom1 = x*TILE_SIZE + tgx;
         real4 posq1 = posq[atom1];
         LOAD_ATOM1_PARAMETERS
@@ -127,6 +140,10 @@ KERNEL void computeNonbonded(
                 real3 dEdR1 = make_real3(0);
                 real3 dEdR2 = make_real3(0);
 #endif
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+                real dPhi1 = 0.0f;
+                real dPhi2 = 0.0f;
+#endif
 #ifdef USE_EXCLUSIONS
                 bool isExcluded = (atom1 >= NUM_ATOMS || atom2 >= NUM_ATOMS || !(excl & 0x1));
 #endif
@@ -134,6 +151,9 @@ KERNEL void computeNonbonded(
                 const real interactionScale = 0.5f;
                 COMPUTE_INTERACTION
                 energy += 0.5f*tempEnergy;
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+                phi1 += dPhi1;
+#endif
 #ifdef INCLUDE_FORCES
 #ifdef USE_SYMMETRIC
                 force.x -= delta.x*dEdR;
@@ -156,6 +176,9 @@ KERNEL void computeNonbonded(
             unsigned int j = y*TILE_SIZE + tgx;
             localPosq[LOCAL_ID] = posq[j];
             localForce[LOCAL_ID] = 0.0f;
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+            localPhi[LOCAL_ID] = 0.0f;
+#endif
             SYNC_WARPS;
 #ifdef USE_EXCLUSIONS
             excl = (excl >> tgx) | (excl << (TILE_SIZE - tgx));
@@ -179,6 +202,10 @@ KERNEL void computeNonbonded(
                 real3 dEdR1 = make_real3(0);
                 real3 dEdR2 = make_real3(0);
 #endif
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+                real dPhi1 = 0.0f;
+                real dPhi2 = 0.0f;
+#endif
 #ifdef USE_EXCLUSIONS
                 bool isExcluded = (atom1 >= NUM_ATOMS || atom2 >= NUM_ATOMS || !(excl & 0x1));
 #endif
@@ -186,6 +213,10 @@ KERNEL void computeNonbonded(
                 const real interactionScale = 1.0f;
                 COMPUTE_INTERACTION
                 energy += tempEnergy;
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+                phi1 += dPhi1;
+                localPhi[tbx+tj] += dPhi2;
+#endif
 #ifdef INCLUDE_FORCES
 #ifdef USE_SYMMETRIC
                 delta *= dEdR;
@@ -211,6 +242,10 @@ KERNEL void computeNonbonded(
             ATOMIC_ADD(&forceBuffers[offset+PADDED_NUM_ATOMS], static_cast<mm_ulong>(realToFixedPoint(localForce[LOCAL_ID].y)));
             ATOMIC_ADD(&forceBuffers[offset+2*PADDED_NUM_ATOMS], static_cast<mm_ulong>(realToFixedPoint(localForce[LOCAL_ID].z)));
 #endif
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+            if (localPhi[LOCAL_ID] != 0)
+                ATOMIC_ADD(&phiBuffer[offset], static_cast<mm_ulong>(realToFixedPoint(localPhi[LOCAL_ID])));
+#endif
         }
         // Write results for on and off diagonal tiles
 #ifdef INCLUDE_FORCES
@@ -218,6 +253,10 @@ KERNEL void computeNonbonded(
         ATOMIC_ADD(&forceBuffers[offset], static_cast<mm_ulong>(realToFixedPoint(force.x)));
         ATOMIC_ADD(&forceBuffers[offset+PADDED_NUM_ATOMS], static_cast<mm_ulong>(realToFixedPoint(force.y)));
         ATOMIC_ADD(&forceBuffers[offset+2*PADDED_NUM_ATOMS], static_cast<mm_ulong>(realToFixedPoint(force.z)));
+#endif
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+        if (phi1 != 0)
+            ATOMIC_ADD(&phiBuffer[x*TILE_SIZE + tgx], static_cast<mm_ulong>(realToFixedPoint(phi1)));
 #endif
     }
 
@@ -245,6 +284,9 @@ KERNEL void computeNonbonded(
     while (pos < end) {
         const bool hasExclusions = false;
         real3 force = make_real3(0);
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+        real phi1 = 0.0f;
+#endif
         bool includeTile = true;
 
         // Extract the coordinates of this tile.
@@ -295,6 +337,9 @@ KERNEL void computeNonbonded(
 #endif
             atomIndices[LOCAL_ID] = j;
             localForce[LOCAL_ID] = 0.0f;
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+            localPhi[LOCAL_ID] = 0.0f;
+#endif
             if (j < PADDED_NUM_ATOMS) {
                 // Load position of atom j from global memory
                 localPosq[LOCAL_ID] = posq[j];
@@ -327,6 +372,10 @@ KERNEL void computeNonbonded(
                     real3 dEdR1 = make_real3(0);
                     real3 dEdR2 = make_real3(0);
 #endif
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+                    real dPhi1 = 0.0f;
+                    real dPhi2 = 0.0f;
+#endif
 #ifdef USE_EXCLUSIONS
                     bool isExcluded = (atom1 >= NUM_ATOMS || atom2 >= NUM_ATOMS);
 #endif
@@ -334,6 +383,10 @@ KERNEL void computeNonbonded(
                     const real interactionScale = 1.0f;
                     COMPUTE_INTERACTION
                     energy += tempEnergy;
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+                    phi1 += dPhi1;
+                    localPhi[tbx+tj] += dPhi2;
+#endif
 #ifdef INCLUDE_FORCES
 #ifdef USE_SYMMETRIC
                     delta *= dEdR;
@@ -371,6 +424,10 @@ KERNEL void computeNonbonded(
                     real3 dEdR1 = make_real3(0);
                     real3 dEdR2 = make_real3(0);
 #endif
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+                    real dPhi1 = 0.0f;
+                    real dPhi2 = 0.0f;
+#endif
 #ifdef USE_EXCLUSIONS
                     bool isExcluded = (atom1 >= NUM_ATOMS || atom2 >= NUM_ATOMS);
 #endif
@@ -378,6 +435,10 @@ KERNEL void computeNonbonded(
                     const real interactionScale = 1.0f;
                     COMPUTE_INTERACTION
                     energy += tempEnergy;
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+                    phi1 += dPhi1;
+                    localPhi[tbx+tj] += dPhi2;
+#endif
 #ifdef INCLUDE_FORCES
 #ifdef USE_SYMMETRIC
                     delta *= dEdR;
@@ -408,6 +469,17 @@ KERNEL void computeNonbonded(
                 ATOMIC_ADD(&forceBuffers[atom2+PADDED_NUM_ATOMS], static_cast<mm_ulong>(realToFixedPoint(localForce[LOCAL_ID].y)));
                 ATOMIC_ADD(&forceBuffers[atom2+2*PADDED_NUM_ATOMS], static_cast<mm_ulong>(realToFixedPoint(localForce[LOCAL_ID].z)));
             }
+#endif
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+            if (phi1 != 0)
+                ATOMIC_ADD(&phiBuffer[atom1], static_cast<mm_ulong>(realToFixedPoint(phi1)));
+#ifdef USE_NEIGHBOR_LIST
+            unsigned int phiAtom2 = atomIndices[LOCAL_ID];
+#else
+            unsigned int phiAtom2 = y*TILE_SIZE + tgx;
+#endif
+            if (phiAtom2 < PADDED_NUM_ATOMS && localPhi[LOCAL_ID] != 0)
+                ATOMIC_ADD(&phiBuffer[phiAtom2], static_cast<mm_ulong>(realToFixedPoint(localPhi[LOCAL_ID])));
 #endif
         }
         pos++;
@@ -440,12 +512,20 @@ KERNEL void computeNonbonded(
         real3 dEdR1 = make_real3(0);
         real3 dEdR2 = make_real3(0);
 #endif
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+        real dPhi1 = 0.0f;
+        real dPhi2 = 0.0f;
+#endif
         bool hasExclusions = false;
         bool isExcluded = false;
         real tempEnergy = 0.0f;
         const real interactionScale = 1.0f;
         COMPUTE_INTERACTION
         energy += tempEnergy;
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+        saveSinglePhi(atom1, dPhi1, phiBuffer);
+        saveSinglePhi(atom2, dPhi2, phiBuffer);
+#endif
 #ifdef INCLUDE_FORCES
 #ifdef USE_SYMMETRIC
         real3 dEdR1 = delta*dEdR;

@@ -260,6 +260,11 @@ KERNEL void gridInterpolateForce(GLOBAL const real4* RESTRICT posq, GLOBAL mm_ul
 #else
         GLOBAL const real* RESTRICT charges
 #endif
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+#ifndef USE_LJPME
+        , GLOBAL mm_ulong* RESTRICT phiBuffer, GLOBAL const int* RESTRICT isTitratable
+#endif
+#endif
         ) {
     real3 data[PME_ORDER];
     real3 ddata[PME_ORDER];
@@ -288,8 +293,13 @@ KERNEL void gridInterpolateForce(GLOBAL const real4* RESTRICT posq, GLOBAL mm_ul
 #else
         real q = CHARGE*EPSILON_FACTOR;
 #endif
+#if defined(COMPUTE_ELECTROSTATIC_POTENTIAL) && !defined(USE_LJPME)
+        if (q == 0 && isTitratable[atom] == 0)
+            continue;
+#else
         if (q == 0)
             continue;
+#endif
 
         // Since we need the full set of thetas, it's faster to compute them here than load them
         // from global memory.
@@ -323,6 +333,9 @@ KERNEL void gridInterpolateForce(GLOBAL const real4* RESTRICT posq, GLOBAL mm_ul
             int zIndex = gridIndex.z+k;
             zGridIndex[k] = zIndex - (zIndex >= GRID_SIZE_Z ? GRID_SIZE_Z : 0);
         }
+#if defined(COMPUTE_ELECTROSTATIC_POTENTIAL) && !defined(USE_LJPME)
+        real phi = 0;
+#endif
         for (int ix = 0; ix < PME_ORDER; ix++) {
             int xbase = gridIndex.x+ix;
             xbase -= (xbase >= GRID_SIZE_X ? GRID_SIZE_X : 0);
@@ -349,7 +362,15 @@ KERNEL void gridInterpolateForce(GLOBAL const real4* RESTRICT posq, GLOBAL mm_ul
             force.x += ddx*yzValue;
             force.y += dx*yzDerivY;
             force.z += dx*yzDerivZ;
+#if defined(COMPUTE_ELECTROSTATIC_POTENTIAL) && !defined(USE_LJPME)
+            phi += dx*yzValue;
+#endif
         }
+#if defined(COMPUTE_ELECTROSTATIC_POTENTIAL) && !defined(USE_LJPME)
+        if (phi != 0)
+            ATOMIC_ADD(&phiBuffer[atom], (mm_ulong) realToFixedPoint(phi*EPSILON_FACTOR));
+        if (q != 0) {
+#endif
         real forceX = -q*(force.x*GRID_SIZE_X*recipBoxVecX.x);
         real forceY = -q*(force.x*GRID_SIZE_X*recipBoxVecY.x+force.y*GRID_SIZE_Y*recipBoxVecY.y);
         real forceZ = -q*(force.x*GRID_SIZE_X*recipBoxVecZ.x+force.y*GRID_SIZE_Y*recipBoxVecZ.y+force.z*GRID_SIZE_Z*recipBoxVecZ.z);
@@ -361,6 +382,9 @@ KERNEL void gridInterpolateForce(GLOBAL const real4* RESTRICT posq, GLOBAL mm_ul
         forceBuffers[atom] += (mm_ulong) realToFixedPoint(forceX);
         forceBuffers[atom+PADDED_NUM_ATOMS] += (mm_ulong) realToFixedPoint(forceY);
         forceBuffers[atom+2*PADDED_NUM_ATOMS] += (mm_ulong) realToFixedPoint(forceZ);
+#endif
+#if defined(COMPUTE_ELECTROSTATIC_POTENTIAL) && !defined(USE_LJPME)
+        }
 #endif
     }
 }

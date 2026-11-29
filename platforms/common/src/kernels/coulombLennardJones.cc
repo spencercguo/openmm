@@ -74,6 +74,13 @@
     tempEnergy += includeInteraction ? prefactor*erfcAlphaR : 0;
 #endif
     dEdR += includeInteraction ? tempForce*invR*invR : 0;
+#if COMPUTE_ELECTROSTATIC_POTENTIAL && HAS_COULOMB
+    if (includeInteraction) {
+        real dPhi = ONE_4PI_EPS0*erfcAlphaR*invR;
+        dPhi1 = CHARGE2*dPhi;
+        dPhi2 = CHARGE1*dPhi;
+    }
+#endif
 #else
 #ifdef USE_CUTOFF
     unsigned int includeInteraction = (!isExcluded && r2 < CUTOFF_SQUARED);
@@ -105,10 +112,24 @@
     const real prefactor = ONE_4PI_EPS0*CHARGE1*CHARGE2;
     tempForce += prefactor*(invR - 2.0f*REACTION_FIELD_K*r2);
     tempEnergy += includeInteraction ? prefactor*(invR + REACTION_FIELD_K*r2 - REACTION_FIELD_C) : 0;
+    #if COMPUTE_ELECTROSTATIC_POTENTIAL
+    if (includeInteraction) {
+        real dPhi = ONE_4PI_EPS0*(invR + REACTION_FIELD_K*r2 - REACTION_FIELD_C);
+        dPhi1 = CHARGE2*dPhi;
+        dPhi2 = CHARGE1*dPhi;
+    }
+    #endif
   #else
     const real prefactor = ONE_4PI_EPS0*CHARGE1*CHARGE2*invR;
     tempForce += prefactor;
     tempEnergy += includeInteraction ? prefactor : 0;
+    #if COMPUTE_ELECTROSTATIC_POTENTIAL
+    if (includeInteraction) {
+        real dPhi = ONE_4PI_EPS0*invR;
+        dPhi1 = CHARGE2*dPhi;
+        dPhi2 = CHARGE1*dPhi;
+    }
+    #endif
   #endif
 #endif
     dEdR += includeInteraction ? tempForce*invR*invR : 0;

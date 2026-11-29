@@ -757,10 +757,10 @@ double CpuCalcPmeReciprocalForceKernel::finishComputation(IO& io) {
         }
     }
     if (includeForces) {
-        io.setForce(&force[0]);
+        io.setForce(force.data());
     }
     if (includeChargeDerivatives) {
-        io.setChargeDerivatives(&chargeDerivatives[0]);
+        io.setChargeDerivatives(chargeDerivatives.data());
     }
     return energy;
 }

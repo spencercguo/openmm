@@ -29,6 +29,7 @@
 #include "HipPlatform.h"
 #include "openmm/common/CommonKernels.h"
 #include "openmm/common/CommonParallelKernels.h"
+#include "openmm/common/CommonCalcConstantPHForce.h"
 #include "openmm/common/CommonCalcCustomGBForceKernel.h"
 #include "openmm/common/CommonCalcCustomHbondForceKernel.h"
 #include "openmm/common/CommonCalcCustomManyParticleForceKernel.h"
@@ -107,6 +108,8 @@ KernelImpl* HipKernelFactory::createKernelImpl(std::string name, const Platform&
         return new HipCalcNonbondedForceKernel(name, platform, cu, context.getSystem());
     if (name == CalcConstantPotentialForceKernel::Name())
         return new HipCalcConstantPotentialForceKernel(name, platform, cu, context.getSystem());
+    if (name == CalcConstantPHForceKernel::Name())
+        return new CommonCalcConstantPHForceKernel(name, platform, cu, context.getSystem());
     if (name == CalcCustomNonbondedForceKernel::Name())
         return new CommonCalcCustomNonbondedForceKernel(name, platform, cu, context.getSystem());
     if (name == CalcGBSAOBCForceKernel::Name())

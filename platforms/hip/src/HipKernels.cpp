@@ -47,6 +47,7 @@ void HipCalcForcesAndEnergyKernel::initialize(const System& system) {
 
 void HipCalcForcesAndEnergyKernel::beginComputation(ContextImpl& context, bool includeForces, bool includeEnergy, int groups) {
     cu.setForcesValid(true);
+    cu.resetConstantPHStepFlags();
     ContextSelector selector(cu);
     cu.clearAutoclearBuffers();
     cu.updateGlobalParamValues();
@@ -67,6 +68,7 @@ double HipCalcForcesAndEnergyKernel::finishComputation(ContextImpl& context, boo
     double sum = 0.0;
     for (auto computation : cu.getPostComputations())
         sum += computation->computeForceAndEnergy(includeForces, includeEnergy, groups);
+    cu.finalizeConstantPH();
     cu.getIntegrationUtilities().distributeForcesFromVirtualSites();
     if (includeEnergy)
         sum += cu.reduceEnergy();

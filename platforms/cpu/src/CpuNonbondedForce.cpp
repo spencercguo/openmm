@@ -49,7 +49,7 @@ const int CpuNonbondedForce::NUM_TABLE_POINTS = 2048;
 
 CpuNonbondedForce::CpuNonbondedForce(const CpuNeighborList& neighbors) : neighborList(&neighbors), cutoff(false), useSwitch(false), periodic(false),
         periodicExceptions(false), ewald(false), pme(false), ljpme(false), tableIsValid(false), expTableIsValid(false), cutoffDistance(0.0f),
-        alphaDispersionEwald(0.0f), alphaEwald(0.0f) {
+        alphaDispersionEwald(0.0f), alphaEwald(0.0f), includeEnergy(false), includePotential(false) {
 }
 
 CpuNonbondedForce::~CpuNonbondedForce() {
@@ -244,7 +244,7 @@ void CpuNonbondedForce::tabulateExpTerms() {
 
 void CpuNonbondedForce::calculateReciprocalIxn(int numberOfAtoms, float* posq, const vector<Vec3>& atomCoordinates,
                                                const vector<pair<float, float> >& atomParameters, const vector<float> &C6params, const vector<set<int> >& exclusions,
-                                               vector<Vec3>& forces, double* totalEnergy) const {
+                                               vector<Vec3>& forces, double* totalEnergy, vector<double>* electrostaticPotential) const {
     typedef std::complex<float> d_complex;
 
     static const float epsilon     =  1.0;
@@ -260,7 +260,7 @@ void CpuNonbondedForce::calculateReciprocalIxn(int numberOfAtoms, float* posq, c
         for (int i = 0; i < numberOfAtoms; i++)
             charges[i] = posq[4*i+3];
         double recipEnergy = 0.0;
-        pme.exec(atomCoordinates, forces, charges, periodicBoxVectors, recipEnergy);
+        pme.exec(atomCoordinates, forces, charges, periodicBoxVectors, recipEnergy, electrostaticPotential);
         if (totalEnergy)
             *totalEnergy += recipEnergy;
 
@@ -301,6 +301,7 @@ void CpuNonbondedForce::calculateReciprocalIxn(int numberOfAtoms, float* posq, c
         vector<d_complex> eir(kmax*numberOfAtoms*3);
         vector<d_complex> tab_xy(numberOfAtoms);
         vector<d_complex> tab_qxyz(numberOfAtoms);
+        vector<d_complex> tab_xyz(electrostaticPotential != nullptr ? numberOfAtoms : 0);
 
         for (int i = 0; (i < numberOfAtoms); i++) {
             float* pos = posq+4*i;
@@ -335,12 +336,20 @@ void CpuNonbondedForce::calculateReciprocalIxn(int numberOfAtoms, float* posq, c
                 }
                 for (int rz = lowrz; rz < numRz; rz++) {
                     if (rz >= 0) {
-                        for (int n = 0; n < numberOfAtoms; n++)
-                            tab_qxyz[n] = posq[4*n+3] * (tab_xy[n] * EIR(rz, n, 2));
+                        for (int n = 0; n < numberOfAtoms; n++) {
+                            const d_complex e = tab_xy[n] * EIR(rz, n, 2);
+                            if (electrostaticPotential != nullptr)
+                                tab_xyz[n] = e;
+                            tab_qxyz[n] = posq[4*n+3] * e;
+                        }
                     }
                     else {
-                        for (int n = 0; n < numberOfAtoms; n++)
-                            tab_qxyz[n] = posq[4*n+3] * (tab_xy[n] * conj(EIR(-rz, n, 2)));
+                        for (int n = 0; n < numberOfAtoms; n++) {
+                            const d_complex e = tab_xy[n] * conj(EIR(-rz, n, 2));
+                            if (electrostaticPotential != nullptr)
+                                tab_xyz[n] = e;
+                            tab_qxyz[n] = posq[4*n+3] * e;
+                        }
                     }
                     float cs = 0.0f;
                     float ss = 0.0f;
@@ -361,6 +370,13 @@ void CpuNonbondedForce::calculateReciprocalIxn(int numberOfAtoms, float* posq, c
                         forces[n][2] += 2 * recipCoeff * force * kz;
                     }
 
+                    if (electrostaticPotential != nullptr) {
+                        const double potCoeff = 2.0 * recipCoeff * ak;
+                        for (int n = 0; n < numberOfAtoms; n++) {
+                            (*electrostaticPotential)[n] += potCoeff * (cs * tab_xyz[n].real() + ss * tab_xyz[n].imag());
+                        }
+                    }
+
                     if (totalEnergy)
                         *totalEnergy += recipCoeff * ak * (cs * cs + ss * ss);
 
@@ -374,7 +390,8 @@ void CpuNonbondedForce::calculateReciprocalIxn(int numberOfAtoms, float* posq, c
 
 
 void CpuNonbondedForce::calculateDirectIxn(int numberOfAtoms, float* posq, const vector<Vec3>& atomCoordinates, const vector<pair<float, float> >& atomParameters,
-                                           const vector<float>& C6params, const vector<set<int> >& exclusions, vector<AlignedArray<float> >& threadForce, double* totalEnergy, ThreadPool& threads) {
+                                           const vector<float>& C6params, const vector<set<int> >& exclusions, vector<AlignedArray<float> >& threadForce, double* totalEnergy, ThreadPool& threads,
+                                           vector<double>* electrostaticPotential) {
     // Record the parameters for the threads.
     
     this->numberOfAtoms = numberOfAtoms;
@@ -385,7 +402,10 @@ void CpuNonbondedForce::calculateDirectIxn(int numberOfAtoms, float* posq, const
     this->exclusions = &exclusions[0];
     this->threadForce = &threadForce;
     includeEnergy = (totalEnergy != NULL);
+    includePotential = (electrostaticPotential != nullptr);
     threadEnergy.resize(threads.getNumThreads());
+    if (includePotential)
+        threadPotential.resize(threads.getNumThreads());
     atomicCounter = 0;
     atomicCounter2 = 0;
     
@@ -394,7 +414,7 @@ void CpuNonbondedForce::calculateDirectIxn(int numberOfAtoms, float* posq, const
     threads.execute([&] (ThreadPool& threads, int threadIndex) { threadComputeDirect(threads, threadIndex); });
     threads.waitForThreads();
     
-    // Combine the energies from all the threads.
+    // Combine the energies and electrostatic potentials from all the threads.
     
     if (totalEnergy != NULL) {
         double directEnergy = 0;
@@ -402,6 +422,13 @@ void CpuNonbondedForce::calculateDirectIxn(int numberOfAtoms, float* posq, const
         for (int i = 0; i < numThreads; i++)
             directEnergy += threadEnergy[i];
         *totalEnergy += directEnergy;
+    }
+    if (electrostaticPotential != nullptr) {
+        int numThreads = threads.getNumThreads();
+        for (int i = 0; i < numThreads; i++) {
+            for (int atom = 0; atom < numberOfAtoms; atom++)
+                (*electrostaticPotential)[atom] += threadPotential[i][atom];
+        }
     }
 }
 
@@ -411,6 +438,11 @@ void CpuNonbondedForce::threadComputeDirect(ThreadPool& threads, int threadIndex
     int numThreads = threads.getNumThreads();
     threadEnergy[threadIndex] = 0;
     double* energyPtr = (includeEnergy ? &threadEnergy[threadIndex] : NULL);
+    double* potentialPtr = nullptr;
+    if (includePotential) {
+        threadPotential[threadIndex].assign(numberOfAtoms, 0.0);
+        potentialPtr = threadPotential[threadIndex].data();
+    }
     float* forces = &(*threadForce)[threadIndex][0];
     fvec4 boxSize(periodicBoxVectors[0][0], periodicBoxVectors[1][1], periodicBoxVectors[2][2], 0);
     fvec4 invBoxSize(recipBoxSize[0], recipBoxSize[1], recipBoxSize[2], 0);
@@ -420,7 +452,7 @@ void CpuNonbondedForce::threadComputeDirect(ThreadPool& threads, int threadIndex
             int nextBlock = atomicCounter++;
             if (nextBlock >= neighborList->getNumBlocks())
                 break;
-            calculateBlockEwaldIxn(nextBlock, forces, energyPtr, boxSize, invBoxSize);
+            calculateBlockEwaldIxn(nextBlock, forces, energyPtr, boxSize, invBoxSize, potentialPtr);
         }
 
         // Now subtract off the exclusions, since they were implicitly included in the reciprocal space sum.
@@ -454,9 +486,21 @@ void CpuNonbondedForce::threadComputeDirect(ThreadPool& threads, int threadIndex
                             (fvec4(forces+4*j)+result).store(forces+4*j);
                             if (includeEnergy)
                                 threadEnergy[threadIndex] -= chargeProdOverR*erfAlphaR;
+                            if (potentialPtr != nullptr) {
+                                const double dPhiExcl = ONE_4PI_EPS0*static_cast<double>(inverseR)*static_cast<double>(erfAlphaR);
+                                potentialPtr[i] -= dPhiExcl*posq[4*j+3];
+                                potentialPtr[j] -= dPhiExcl*posq[4*i+3];
+                            }
                         }
-                        else if (includeEnergy)
-                            threadEnergy[threadIndex] -= alphaEwald*TWO_OVER_SQRT_PI*scaledChargeI*posq[4*j+3];
+                        else {
+                            if (includeEnergy)
+                                threadEnergy[threadIndex] -= alphaEwald*TWO_OVER_SQRT_PI*scaledChargeI*posq[4*j+3];
+                            if (potentialPtr != nullptr) {
+                                const double dPhiExcl = ONE_4PI_EPS0*static_cast<double>(alphaEwald)*TWO_OVER_SQRT_PI;
+                                potentialPtr[i] -= dPhiExcl*posq[4*j+3];
+                                potentialPtr[j] -= dPhiExcl*posq[4*i+3];
+                            }
+                        }
                         if (ljpme) {
                             float C6ij = C6params[i]*C6params[j];
                             float inverseR2 = 1.0f/r2;
@@ -480,7 +524,7 @@ void CpuNonbondedForce::threadComputeDirect(ThreadPool& threads, int threadIndex
             int nextBlock = atomicCounter++;
             if (nextBlock >= neighborList->getNumBlocks())
                 break;
-            calculateBlockIxn(nextBlock, forces, energyPtr, boxSize, invBoxSize);
+            calculateBlockIxn(nextBlock, forces, energyPtr, boxSize, invBoxSize, potentialPtr);
         }
     }
 }

@@ -43,6 +43,7 @@
 #include "openmm/Vec3.h"
 #include "openmm/internal/ContextImpl.h"
 #include <condition_variable>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <queue>
@@ -662,6 +663,129 @@ public:
      * up to date.
      */
     void updateGlobalParamValues();
+    /**
+     * Get whether a ConstantPHForce is present in the System.
+     */
+    bool getHasConstantPH() const {
+        return hasConstantPH;
+    }
+    /**
+     * Set whether a ConstantPHForce is present in the System.
+     */
+    void setHasConstantPH(bool has) {
+        hasConstantPH = has;
+    }
+    /**
+     * Get whether NonbondedForce was evaluated during the current force/energy computation.
+     */
+    bool getNonbondedComputedThisStep() const {
+        return nonbondedComputedThisStep;
+    }
+    /**
+     * Set whether NonbondedForce was evaluated during the current force/energy computation.
+     */
+    void setNonbondedComputedThisStep(bool computed) {
+        nonbondedComputedThisStep = computed;
+    }
+    /**
+     * Get whether ConstantPHForce was evaluated during the current force/energy computation.
+     */
+    bool getConstantPHComputedThisStep() const {
+        return constantPHComputedThisStep;
+    }
+    /**
+     * Set whether ConstantPHForce was evaluated during the current force/energy computation.
+     */
+    void setConstantPHComputedThisStep(bool computed) {
+        constantPHComputedThisStep = computed;
+    }
+    /**
+     * Get whether ConstantPHForce energy should be included in the current computation.
+     */
+    bool getConstantPHIncludeEnergy() const {
+        return constantPHIncludeEnergy;
+    }
+    /**
+     * Set whether ConstantPHForce energy should be included in the current computation.
+     */
+    void setConstantPHIncludeEnergy(bool include) {
+        constantPHIncludeEnergy = include;
+    }
+    /**
+     * Get the 64-bit fixed-point per-atom electrostatic potential buffer (dV_elec/dq_i).
+     */
+    ComputeArray& getElectrostaticPotential() {
+        return electrostaticPotential;
+    }
+    /**
+     * Get the per-atom flag array (1 for titratable/buffer atoms, 0 otherwise).
+     */
+    ComputeArray& getIsTitratableAtom() {
+        return isTitratableAtom;
+    }
+    /**
+     * Get pending nonbonded charges set before NonbondedForce initialized.
+     */
+    std::vector<double>& getPendingNonbondedCharges() {
+        return pendingNonbondedCharges;
+    }
+    /**
+     * Set the host-side callback used to push initial/updated charges to NonbondedForce.
+     */
+    void setUpdateNonbondedChargesFromHostCallback(std::function<void(const std::vector<double>&)> cb) {
+        updateNonbondedChargesFromHostCallback = std::move(cb);
+    }
+    /**
+     * Get the host-side callback used to push charges to NonbondedForce.
+     */
+    const std::function<void(const std::vector<double>&)>& getUpdateNonbondedChargesFromHostCallback() const {
+        return updateNonbondedChargesFromHostCallback;
+    }
+    /**
+     * Set the GPU-side callback used to scatter updated titratable charges to NonbondedForce without host sync.
+     */
+    void setUpdateNonbondedFromGpuTitratableChargesCallback(std::function<void(ArrayInterface&, ArrayInterface&, int)> cb) {
+        updateNonbondedFromGpuTitratableChargesCallback = std::move(cb);
+    }
+    /**
+     * Get the GPU-side callback used to scatter updated titratable charges to NonbondedForce.
+     */
+    const std::function<void(ArrayInterface&, ArrayInterface&, int)>& getUpdateNonbondedFromGpuTitratableChargesCallback() const {
+        return updateNonbondedFromGpuTitratableChargesCallback;
+    }
+    /**
+     * Set the post-PME callback to add 1-4, self, and neutralizing plasma contributions to phiBuffer.
+     */
+    void setFinalizeNonbondedPhiCallback(std::function<void()> cb) {
+        finalizeNonbondedPhiCallback = std::move(cb);
+    }
+    /**
+     * Get the post-PME callback for NonbondedForce electrostatic potentials.
+     */
+    const std::function<void()>& getFinalizeNonbondedPhiCallback() const {
+        return finalizeNonbondedPhiCallback;
+    }
+    /**
+     * Set the post-PME callback to reduce phiBuffer and evaluate ConstantPHForce lambda forces/energies.
+     */
+    void setFinalizeConstantPHPostPmeCallback(std::function<void()> cb) {
+        finalizeConstantPHPostPmeCallback = std::move(cb);
+    }
+    /**
+     * Get the post-PME callback for ConstantPHForce.
+     */
+    const std::function<void()>& getFinalizeConstantPHPostPmeCallback() const {
+        return finalizeConstantPHPostPmeCallback;
+    }
+    /**
+     * Reset per-step ConstantPHForce evaluation flags at the start of force/energy computation.
+     */
+    void resetConstantPHStepFlags();
+    /**
+     * Finalize ConstantPHForce electrostatic potentials, lambda forces, and lambda energies
+     * after postComputations (and PME stream sync) have completed.
+     */
+    void finalizeConstantPH();
 protected:
     struct Molecule;
     struct MoleculeGroup;
@@ -705,6 +829,13 @@ protected:
     std::vector<double> lastGlobalParamValues;
     std::vector<std::string> energyParamDerivNames;
     std::map<std::string, double> energyParamDerivWorkspace;
+    bool hasConstantPH, nonbondedComputedThisStep, constantPHComputedThisStep, constantPHIncludeEnergy;
+    ComputeArray electrostaticPotential, isTitratableAtom;
+    std::vector<double> pendingNonbondedCharges;
+    std::function<void(const std::vector<double>&)> updateNonbondedChargesFromHostCallback;
+    std::function<void(ArrayInterface&, ArrayInterface&, int)> updateNonbondedFromGpuTitratableChargesCallback;
+    std::function<void()> finalizeNonbondedPhiCallback;
+    std::function<void()> finalizeConstantPHPostPmeCallback;
     WorkThread* workThread;
 };
 

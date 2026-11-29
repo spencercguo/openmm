@@ -66,24 +66,24 @@ protected:
       --------------------------------------------------------------------------------------- 
       @{
       */
-    void calculateBlockIxn(int blockIndex, float* forces, double* totalEnergy, const fvec4& boxSize, const fvec4& invBoxSize);
-    void calculateBlockEwaldIxn(int blockIndex, float* forces, double* totalEnergy, const fvec4& boxSize, const fvec4& invBoxSize);
+    void calculateBlockIxn(int blockIndex, float* forces, double* totalEnergy, const fvec4& boxSize, const fvec4& invBoxSize, double* electrostaticPotential = nullptr) override;
+    void calculateBlockEwaldIxn(int blockIndex, float* forces, double* totalEnergy, const fvec4& boxSize, const fvec4& invBoxSize, double* electrostaticPotential = nullptr) override;
     /** @} */
 
     /**---------------------------------------------------------------------------------------
       Calculate all the interactions for one atom block. Identical to function prototypes above but
       with an extra template parameter to choose whether to use Ewald processing or not.
       --------------------------------------------------------------------------------------- */
-    template<BlockType BLOCK_TYPE>
-    void calculateBlockIxnHandler(int blockIndex, float* forces, double* totalEnergy, const fvec4& boxSize, const fvec4& invBoxSize);
+    template<BlockType BLOCK_TYPE, bool COMPUTE_POTENTIAL>
+    void calculateBlockIxnHandler(int blockIndex, float* forces, double* totalEnergy, const fvec4& boxSize, const fvec4& invBoxSize, double* electrostaticPotential);
 
     /**
     * Templatized implementation of calculateBlockIxn. It can handle both Ewald and non-ewald interactions
     * through a template parameter since the code is so similar for the two cases. Note also that the
     * floating-point SIMD type is also templated to allow any suitable type to be used.
     */
-    template <int PERIODIC_TYPE, BlockType BLOCK_TYPE>
-    void calculateBlockIxnImpl(int blockIndex, float* forces, double* totalEnergy, const fvec4& boxSize, const fvec4& invBoxSize, const fvec4& blockCenter);
+    template <int PERIODIC_TYPE, BlockType BLOCK_TYPE, bool COMPUTE_POTENTIAL>
+    void calculateBlockIxnImpl(int blockIndex, float* forces, double* totalEnergy, const fvec4& boxSize, const fvec4& invBoxSize, const fvec4& blockCenter, double* electrostaticPotential);
 
     /**
      * Compute the displacement and squared distance between a collection of points, optionally using
@@ -122,18 +122,24 @@ CpuNonbondedForceFvec<FVEC>::approximateFunctionFromTable(const std::vector<floa
 }
 
 template<typename FVEC>
-void CpuNonbondedForceFvec<FVEC>::calculateBlockIxn(int blockIndex, float* forces, double* totalEnergy, const fvec4& boxSize, const fvec4& invBoxSize) {
-    calculateBlockIxnHandler<BlockType::NON_EWALD>(blockIndex, forces, totalEnergy, boxSize, invBoxSize);
+void CpuNonbondedForceFvec<FVEC>::calculateBlockIxn(int blockIndex, float* forces, double* totalEnergy, const fvec4& boxSize, const fvec4& invBoxSize, double* electrostaticPotential) {
+    if (electrostaticPotential != nullptr)
+        calculateBlockIxnHandler<BlockType::NON_EWALD, true>(blockIndex, forces, totalEnergy, boxSize, invBoxSize, electrostaticPotential);
+    else
+        calculateBlockIxnHandler<BlockType::NON_EWALD, false>(blockIndex, forces, totalEnergy, boxSize, invBoxSize, nullptr);
 }
 
 template<typename FVEC>
-void CpuNonbondedForceFvec<FVEC>::calculateBlockEwaldIxn(int blockIndex, float* forces, double* totalEnergy, const fvec4& boxSize, const fvec4& invBoxSize) {
-    calculateBlockIxnHandler<BlockType::EWALD>(blockIndex, forces, totalEnergy, boxSize, invBoxSize);
+void CpuNonbondedForceFvec<FVEC>::calculateBlockEwaldIxn(int blockIndex, float* forces, double* totalEnergy, const fvec4& boxSize, const fvec4& invBoxSize, double* electrostaticPotential) {
+    if (electrostaticPotential != nullptr)
+        calculateBlockIxnHandler<BlockType::EWALD, true>(blockIndex, forces, totalEnergy, boxSize, invBoxSize, electrostaticPotential);
+    else
+        calculateBlockIxnHandler<BlockType::EWALD, false>(blockIndex, forces, totalEnergy, boxSize, invBoxSize, nullptr);
 }
 
 template<typename FVEC>
-template<BlockType BLOCK_TYPE>
-void CpuNonbondedForceFvec<FVEC>::calculateBlockIxnHandler(int blockIndex, float* forces, double* totalEnergy, const fvec4& boxSize, const fvec4& invBoxSize) {
+template<BlockType BLOCK_TYPE, bool COMPUTE_POTENTIAL>
+void CpuNonbondedForceFvec<FVEC>::calculateBlockIxnHandler(int blockIndex, float* forces, double* totalEnergy, const fvec4& boxSize, const fvec4& invBoxSize, double* electrostaticPotential) {
     // Determine whether we need to apply periodic boundary conditions.
 
     PeriodicType periodicType;
@@ -175,25 +181,26 @@ void CpuNonbondedForceFvec<FVEC>::calculateBlockIxnHandler(int blockIndex, float
     
     // Call the appropriate version depending on what calculation is required for periodic boundary conditions.
     if (!cutoff)
-        calculateBlockIxnImpl<NoCutoff, BLOCK_TYPE>(blockIndex, forces, totalEnergy, boxSize, invBoxSize, blockCenter);
+        calculateBlockIxnImpl<NoCutoff, BLOCK_TYPE, COMPUTE_POTENTIAL>(blockIndex, forces, totalEnergy, boxSize, invBoxSize, blockCenter, electrostaticPotential);
     else if (periodicType == NoPeriodic)
-        calculateBlockIxnImpl<NoPeriodic, BLOCK_TYPE>(blockIndex, forces, totalEnergy, boxSize, invBoxSize, blockCenter);
+        calculateBlockIxnImpl<NoPeriodic, BLOCK_TYPE, COMPUTE_POTENTIAL>(blockIndex, forces, totalEnergy, boxSize, invBoxSize, blockCenter, electrostaticPotential);
     else if (periodicType == PeriodicPerAtom)
-        calculateBlockIxnImpl<PeriodicPerAtom, BLOCK_TYPE>(blockIndex, forces, totalEnergy, boxSize, invBoxSize, blockCenter);
+        calculateBlockIxnImpl<PeriodicPerAtom, BLOCK_TYPE, COMPUTE_POTENTIAL>(blockIndex, forces, totalEnergy, boxSize, invBoxSize, blockCenter, electrostaticPotential);
     else if (periodicType == PeriodicPerInteraction)
-        calculateBlockIxnImpl<PeriodicPerInteraction, BLOCK_TYPE>(blockIndex, forces, totalEnergy, boxSize, invBoxSize, blockCenter);
+        calculateBlockIxnImpl<PeriodicPerInteraction, BLOCK_TYPE, COMPUTE_POTENTIAL>(blockIndex, forces, totalEnergy, boxSize, invBoxSize, blockCenter, electrostaticPotential);
     else if (periodicType == PeriodicTriclinic)
-        calculateBlockIxnImpl<PeriodicTriclinic, BLOCK_TYPE>(blockIndex, forces, totalEnergy, boxSize, invBoxSize, blockCenter);
+        calculateBlockIxnImpl<PeriodicTriclinic, BLOCK_TYPE, COMPUTE_POTENTIAL>(blockIndex, forces, totalEnergy, boxSize, invBoxSize, blockCenter, electrostaticPotential);
 }
 
 template<typename FVEC>
-template <int PERIODIC_TYPE, BlockType BLOCK_TYPE>
-void CpuNonbondedForceFvec<FVEC>::calculateBlockIxnImpl(int blockIndex, float* forces, double* totalEnergy, const fvec4& boxSize, const fvec4& invBoxSize, const fvec4& blockCenter) {
+template <int PERIODIC_TYPE, BlockType BLOCK_TYPE, bool COMPUTE_POTENTIAL>
+void CpuNonbondedForceFvec<FVEC>::calculateBlockIxnImpl(int blockIndex, float* forces, double* totalEnergy, const fvec4& boxSize, const fvec4& invBoxSize, const fvec4& blockCenter, double* electrostaticPotential) {
     // Load the positions and parameters of the atoms in the block.
 
     const int32_t* blockAtom = &neighborList->getSortedAtoms()[blockSize*blockIndex];
     fvec4 blockAtomPosq[blockSize];
     FVEC blockAtomForceX(0.0f), blockAtomForceY(0.0f), blockAtomForceZ(0.0f);
+    FVEC blockAtomPotential(0.0f);
     FVEC blockAtomX, blockAtomY, blockAtomZ, blockAtomCharge;
     for (int i = 0; i < blockSize; i++) {
         blockAtomPosq[i] = fvec4(posq+4*blockAtom[i]);
@@ -288,19 +295,27 @@ void CpuNonbondedForceFvec<FVEC>::calculateBlockIxnImpl(int blockIndex, float* f
         }
         dEdR *= inverseR*inverseR;
 
-        // Accumulate energies.
-        if (totalEnergy) {
+        // Accumulate energies and electrostatic potential.
+        if (totalEnergy || COMPUTE_POTENTIAL) {
+            FVEC coulombKernel;
             if (BLOCK_TYPE == BlockType::EWALD)
-                energy += chargeProd*inverseR*approximateFunctionFromTable(erfcTable, alphaEwald*r, FVEC(erfcDXInv));
+                coulombKernel = inverseR*approximateFunctionFromTable(erfcTable, alphaEwald*r, FVEC(erfcDXInv));
             else {  // Non-ewald.
                 if (cutoff)
-                    energy += chargeProd*(inverseR+krf*r2-crf);
+                    coulombKernel = inverseR+krf*r2-crf;
                 else
-                    energy += chargeProd*inverseR;
+                    coulombKernel = inverseR;
             }
-            energy = blendZero(energy, include);
+            if (totalEnergy) {
+                energy += chargeProd*coulombKernel;
+                energy = blendZero(energy, include);
 
-            partialEnergy += energy;
+                partialEnergy += energy;
+            }
+            if constexpr (COMPUTE_POTENTIAL) {
+                blockAtomPotential += blendZero(coulombKernel*(static_cast<float>(ONE_4PI_EPS0)*posq[4*atom+3]), include);
+                electrostaticPotential[atom] += static_cast<double>(reduceAdd(blendZero(blockAtomCharge*coulombKernel, include)));
+            }
         }
 
         // Accumulate forces.
@@ -325,6 +340,16 @@ void CpuNonbondedForceFvec<FVEC>::calculateBlockIxnImpl(int blockIndex, float* f
     transpose(blockAtomForceX, blockAtomForceY, blockAtomForceZ, 0.0f, f);
     for (int j = 0; j < blockSize; j++)
         (fvec4(forces+4*blockAtom[j])+f[j]).store(forces+4*blockAtom[j]);
+
+    if constexpr (COMPUTE_POTENTIAL) {
+        float blockPot[blockSize];
+        blockAtomPotential.store(blockPot);
+        for (int j = 0; j < blockSize; j++)
+            electrostaticPotential[blockAtom[j]] += static_cast<double>(blockPot[j]);
+    }
+    else {
+        (void) blockAtomPotential;
+    }
 }
 
 template<typename FVEC>

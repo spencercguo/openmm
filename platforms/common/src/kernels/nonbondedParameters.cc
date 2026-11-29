@@ -34,7 +34,7 @@ KERNEL void computeParameters(GLOBAL mixed* RESTRICT energyBuffer, int includeSe
 #endif
         sigmaEpsilon[i] = make_float2(0.5f*params.y, 2*SQRT(params.z));
         totalCharge += params.x;
-#ifdef HAS_OFFSETS
+#if defined(HAS_OFFSETS) || defined(HAS_CONSTANT_PH)
     #ifdef INCLUDE_EWALD
         energy -= EWALD_SELF_ENERGY_SCALE*params.x*params.x;
     #endif
@@ -68,7 +68,7 @@ KERNEL void computeParameters(GLOBAL mixed* RESTRICT energyBuffer, int includeSe
 
     // Record the total charge from particles processed by this block.
 
-#if defined(HAS_OFFSETS) && defined(INCLUDE_EWALD)
+#if (defined(HAS_OFFSETS) || defined(HAS_CONSTANT_PH)) && defined(INCLUDE_EWALD)
     LOCAL real temp[WORK_GROUP_SIZE];
     temp[LOCAL_ID] = totalCharge;
     for (int i = 1; i < WORK_GROUP_SIZE; i *= 2) {
@@ -112,7 +112,7 @@ KERNEL void computeExclusionParameters(GLOBAL real4* RESTRICT posq, GLOBAL real*
  * This kernel is executed by a single thread block.
  */
 KERNEL void computePlasmaCorrection(GLOBAL real* RESTRICT chargeBuffer, GLOBAL mixed* RESTRICT energyBuffer,
-        real alpha, real volume) {
+        real alpha, real volume, int includeEnergy, GLOBAL real* RESTRICT totalChargeOut) {
     LOCAL real temp[WORK_GROUP_SIZE];
     real sum = 0;
     for (unsigned int index = LOCAL_ID; index < CHARGE_BUFFER_SIZE; index += LOCAL_SIZE)
@@ -125,6 +125,110 @@ KERNEL void computePlasmaCorrection(GLOBAL real* RESTRICT chargeBuffer, GLOBAL m
     }
     if (LOCAL_ID == 0) {
         real totalCharge = temp[0];
-        energyBuffer[0] -= totalCharge*totalCharge/(8*EPSILON0*volume*alpha*alpha);
+        totalChargeOut[0] = totalCharge;
+        if (includeEnergy)
+            energyBuffer[0] -= totalCharge*totalCharge/(8*EPSILON0*volume*alpha*alpha);
     }
 }
+
+#ifdef HAS_CONSTANT_PH
+/**
+ * Scatter GPU-updated titratable charges directly into baseParticleParams and posq/charge.
+ */
+KERNEL void scatterTitratableCharges(int numTitratable, GLOBAL const int* RESTRICT titratableAtoms,
+        GLOBAL const real* RESTRICT titratableCharges, GLOBAL float4* RESTRICT baseParticleParams,
+        GLOBAL real4* RESTRICT posq, GLOBAL real* RESTRICT charge) {
+    for (int i = GLOBAL_ID; i < numTitratable; i += GLOBAL_SIZE) {
+        int atom = titratableAtoms[i];
+        real q = titratableCharges[i];
+        baseParticleParams[atom].x = (float) q;
+#ifdef USE_POSQ_CHARGES
+        posq[atom].w = q;
+#else
+        charge[atom] = q;
+#endif
+    }
+}
+
+/**
+ * Update dynamic scaled 1-4 exception charge products on GPU.
+ */
+KERNEL void updateScaled14Exceptions(int numScaled14, GLOBAL const int4* RESTRICT scaled14Atoms,
+        GLOBAL const real* RESTRICT scaled14Scales, GLOBAL const real4* RESTRICT posq,
+        GLOBAL const real* RESTRICT charge, GLOBAL float4* RESTRICT baseExceptionParams,
+        GLOBAL float4* RESTRICT exceptionParams) {
+    for (int i = GLOBAL_ID; i < numScaled14; i += GLOBAL_SIZE) {
+        int4 info = scaled14Atoms[i];
+        int slot = info.x;
+        int atom1 = info.y;
+        int atom2 = info.z;
+        real scale14 = scaled14Scales[i];
+#ifdef USE_POSQ_CHARGES
+        real q1 = posq[atom1].w;
+        real q2 = posq[atom2].w;
+#else
+        real q1 = charge[atom1];
+        real q2 = charge[atom2];
+#endif
+        real qProd = scale14 * q1 * q2;
+        baseExceptionParams[slot].x = (float) qProd;
+        exceptionParams[slot].x = (float) (ONE_4PI_EPS0 * qProd);
+    }
+}
+
+/**
+ * Accumulate scaled 1-4 exception contributions to per-atom electrostatic potential phiBuffer.
+ */
+KERNEL void addScaled14Potentials(int numScaled14, GLOBAL const int4* RESTRICT scaled14Atoms,
+        GLOBAL const real* RESTRICT scaled14Scales, GLOBAL const real4* RESTRICT posq,
+        GLOBAL const real* RESTRICT charge, GLOBAL mm_ulong* RESTRICT phiBuffer,
+        real4 periodicBoxSize, real4 invPeriodicBoxSize, real4 periodicBoxVecX,
+        real4 periodicBoxVecY, real4 periodicBoxVecZ) {
+    for (int i = GLOBAL_ID; i < numScaled14; i += GLOBAL_SIZE) {
+        int4 info = scaled14Atoms[i];
+        int atom1 = info.y;
+        int atom2 = info.z;
+        real scale14 = scaled14Scales[i];
+        real4 pos1 = posq[atom1];
+        real4 pos2 = posq[atom2];
+#ifdef USE_POSQ_CHARGES
+        real q1 = pos1.w;
+        real q2 = pos2.w;
+#else
+        real q1 = charge[atom1];
+        real q2 = charge[atom2];
+#endif
+        if (q1 == 0 && q2 == 0)
+            continue;
+        real3 delta = make_real3(pos2.x-pos1.x, pos2.y-pos1.y, pos2.z-pos1.z);
+#ifdef EXCEPTIONS_ARE_PERIODIC
+        APPLY_PERIODIC_TO_DELTA(delta)
+#endif
+        real invR = RSQRT(delta.x*delta.x + delta.y*delta.y + delta.z*delta.z);
+        real pref = ONE_4PI_EPS0 * scale14 * invR;
+        if (q2 != 0)
+            ATOMIC_ADD(&phiBuffer[atom1], (mm_ulong) realToFixedPoint(pref * q2));
+        if (q1 != 0)
+            ATOMIC_ADD(&phiBuffer[atom2], (mm_ulong) realToFixedPoint(pref * q1));
+    }
+}
+
+/**
+ * Accumulate Ewald/PME self-energy and neutralizing plasma contributions to phiBuffer.
+ */
+KERNEL void addSelfAndPlasmaPotentials(int numAtoms, real selfCoeff, GLOBAL const real* RESTRICT totalChargeBuffer,
+        real plasmaFactor, GLOBAL const real4* RESTRICT posq, GLOBAL const real* RESTRICT charge,
+        GLOBAL mm_ulong* RESTRICT phiBuffer) {
+    real plasmaCoeff = totalChargeBuffer[0] * plasmaFactor;
+    for (int atom = GLOBAL_ID; atom < numAtoms; atom += GLOBAL_SIZE) {
+#ifdef USE_POSQ_CHARGES
+        real q = posq[atom].w;
+#else
+        real q = charge[atom];
+#endif
+        real phi = selfCoeff * q + plasmaCoeff;
+        if (phi != 0)
+            ATOMIC_ADD(&phiBuffer[atom], (mm_ulong) realToFixedPoint(phi));
+    }
+}
+#endif

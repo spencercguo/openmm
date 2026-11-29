@@ -26,6 +26,7 @@
 #include "OpenCLParallelKernels.h"
 #include "openmm/common/CommonKernels.h"
 #include "openmm/common/CommonParallelKernels.h"
+#include "openmm/common/CommonCalcConstantPHForce.h"
 #include "openmm/common/CommonCalcCustomGBForceKernel.h"
 #include "openmm/common/CommonCalcCustomHbondForceKernel.h"
 #include "openmm/common/CommonCalcCustomManyParticleForceKernel.h"
@@ -104,6 +105,8 @@ KernelImpl* OpenCLKernelFactory::createKernelImpl(std::string name, const Platfo
         return new OpenCLCalcNonbondedForceKernel(name, platform, cl, context.getSystem());
     if (name == CalcConstantPotentialForceKernel::Name())
         return new OpenCLCalcConstantPotentialForceKernel(name, platform, cl, context.getSystem());
+    if (name == CalcConstantPHForceKernel::Name())
+        return new CommonCalcConstantPHForceKernel(name, platform, cl, context.getSystem());
     if (name == CalcCustomNonbondedForceKernel::Name())
         return new CommonCalcCustomNonbondedForceKernel(name, platform, cl, context.getSystem());
     if (name == CalcGBSAOBCForceKernel::Name())

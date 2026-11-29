@@ -9,15 +9,39 @@ const real invR = RECIP(r);
 const real alphaR = EWALD_ALPHA*r;
 const real expAlphaRSqr = EXP(-alphaR*alphaR);
 real tempForce = 0.0f;
+#if COMPUTE_ELECTROSTATIC_POTENTIAL
+real dPhi = 0.0f;
+#endif
 if (alphaR > 1e-6f) {
     const real erfAlphaR = ERF(alphaR);
     const real prefactor = exclusionParams.x*invR;
     tempForce = -prefactor*(erfAlphaR-alphaR*expAlphaRSqr*TWO_OVER_SQRT_PI);
     energy -= prefactor*erfAlphaR;
+#if COMPUTE_ELECTROSTATIC_POTENTIAL
+    dPhi = ONE_4PI_EPS0*erfAlphaR*invR;
+#endif
 }
 else {
     energy -= TWO_OVER_SQRT_PI*EWALD_ALPHA*exclusionParams.x;
+#if COMPUTE_ELECTROSTATIC_POTENTIAL
+    dPhi = ONE_4PI_EPS0*EWALD_ALPHA*TWO_OVER_SQRT_PI;
+#endif
 }
+#if COMPUTE_ELECTROSTATIC_POTENTIAL
+{
+#if USE_POSQ_CHARGES
+    real q1 = pos1.w;
+    real q2 = pos2.w;
+#else
+    real q1 = CHARGES[atom1];
+    real q2 = CHARGES[atom2];
+#endif
+    if (q2 != 0)
+        ATOMIC_ADD(&PHI_BUFFER[atom1], (mm_ulong) realToFixedPoint(-dPhi*q2));
+    if (q1 != 0)
+        ATOMIC_ADD(&PHI_BUFFER[atom2], (mm_ulong) realToFixedPoint(-dPhi*q1));
+}
+#endif
 #if DO_LJPME
 const real dispersionAlphaR = EWALD_DISPERSION_ALPHA*r;
 const real dar2 = dispersionAlphaR*dispersionAlphaR;

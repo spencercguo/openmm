@@ -27,6 +27,7 @@
 #include "MetalPlatform.h"
 #include "openmm/common/CommonKernels.h"
 #include "openmm/common/CommonParallelKernels.h"
+#include "openmm/common/CommonCalcConstantPHForce.h"
 #include "openmm/common/CommonCalcCustomGBForceKernel.h"
 #include "openmm/common/CommonCalcCustomHbondForceKernel.h"
 #include "openmm/common/CommonCalcCustomManyParticleForceKernel.h"
@@ -73,6 +74,8 @@ KernelImpl* MetalKernelFactory::createKernelImpl(std::string name, const Platfor
         return new MetalCalcNonbondedForceKernel(name, platform, mc, context.getSystem());
     if (name == CalcConstantPotentialForceKernel::Name())
         return new MetalCalcConstantPotentialForceKernel(name, platform, mc, context.getSystem());
+    if (name == CalcConstantPHForceKernel::Name())
+        return new CommonCalcConstantPHForceKernel(name, platform, mc, context.getSystem());
     if (name == CalcCustomNonbondedForceKernel::Name())
         return new CommonCalcCustomNonbondedForceKernel(name, platform, mc, context.getSystem());
     if (name == CalcGBSAOBCForceKernel::Name())

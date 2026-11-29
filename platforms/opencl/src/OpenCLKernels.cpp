@@ -40,6 +40,7 @@ void OpenCLCalcForcesAndEnergyKernel::initialize(const System& system) {
 
 void OpenCLCalcForcesAndEnergyKernel::beginComputation(ContextImpl& context, bool includeForces, bool includeEnergy, int groups) {
     cl.setForcesValid(true);
+    cl.resetConstantPHStepFlags();
     cl.clearAutoclearBuffers();
     cl.updateGlobalParamValues();
     for (auto computation : cl.getPreComputations())
@@ -58,6 +59,7 @@ double OpenCLCalcForcesAndEnergyKernel::finishComputation(ContextImpl& context, 
     double sum = 0.0;
     for (auto computation : cl.getPostComputations())
         sum += computation->computeForceAndEnergy(includeForces, includeEnergy, groups);
+    cl.finalizeConstantPH();
     cl.reduceForces();
     cl.getIntegrationUtilities().distributeForcesFromVirtualSites();
     if (includeEnergy)
