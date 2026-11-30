@@ -70,6 +70,91 @@ inline DEVICE cph_df df_from_fixed(mm_ulong rawBits) {
     return ((double) raw) * 2.3283064365386962890625e-10;
 }
 
+#elif defined(__CUDA_ARCH__) || defined(USE_HIP)
+
+// CUDA compiles Common kernels with --use_fast_math (fmad/ftz/prec-div=false), which
+// breaks pure-float Dekker/Knuth double-float error-free transformations.  CUDA and HIP
+// always support native IEEE-754 double in device code (unaffected by --use_fast_math),
+// so keep the float2 buffer layout while performing each cph_df operation in native double.
+typedef float2 cph_df;
+
+inline DEVICE double df_to_double(cph_df a) {
+    return (double) a.x + (double) a.y;
+}
+
+inline DEVICE cph_df df_from_double(double d) {
+    float hi = (float) d;
+    float lo = (float) (d - (double) hi);
+    return make_float2(hi, lo);
+}
+
+inline DEVICE cph_df df_make(float hi, float lo) {
+    return make_float2(hi, lo);
+}
+
+inline DEVICE cph_df df_from_float(float x) {
+    return make_float2(x, 0.0f);
+}
+
+inline DEVICE float df_hi(cph_df a) {
+    return a.x;
+}
+
+inline DEVICE float df_lo(cph_df a) {
+    return a.y;
+}
+
+inline DEVICE cph_df df_neg(cph_df a) {
+    return make_float2(-a.x, -a.y);
+}
+
+inline DEVICE cph_df df_add(cph_df a, cph_df b) {
+    return df_from_double(df_to_double(a) + df_to_double(b));
+}
+
+inline DEVICE cph_df df_sub(cph_df a, cph_df b) {
+    return df_from_double(df_to_double(a) - df_to_double(b));
+}
+
+inline DEVICE cph_df df_mul(cph_df a, cph_df b) {
+    return df_from_double(df_to_double(a) * df_to_double(b));
+}
+
+inline DEVICE cph_df df_div(cph_df a, cph_df b) {
+    return df_from_double(df_to_double(a) / df_to_double(b));
+}
+
+inline DEVICE cph_df df_sqrt(cph_df a) {
+    double v = df_to_double(a);
+    return (v > 0.0) ? df_from_double(sqrt(v)) : df_from_float(0.0f);
+}
+
+inline DEVICE bool df_gt(cph_df a, cph_df b) {
+    return df_to_double(a) > df_to_double(b);
+}
+
+inline DEVICE bool df_lt(cph_df a, cph_df b) {
+    return df_to_double(a) < df_to_double(b);
+}
+
+inline DEVICE cph_df df_exp(cph_df a) {
+    double v = df_to_double(a);
+    if (v < -80.0)
+        return df_from_float(0.0f);
+    if (v > 80.0)
+        return df_from_float(1.0e34f);
+    return df_from_double(exp(v));
+}
+
+inline DEVICE cph_df df_erfc(cph_df a) {
+    return df_from_double(erfc(df_to_double(a)));
+}
+
+inline DEVICE cph_df df_from_fixed(mm_ulong rawBits) {
+    mm_long raw = (mm_long) rawBits;
+    return df_from_double(((double) raw) * 2.3283064365386962890625e-10);
+}
+
 #else
 
 typedef float2 cph_df;
