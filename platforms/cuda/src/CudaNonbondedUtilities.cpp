@@ -661,7 +661,7 @@ CUfunction CudaNonbondedUtilities::createInteractionKernel(const string& source,
     shuffleWarpData << "shflForce.y = real_shfl(shflForce.y, tgx+1);\n";
     shuffleWarpData << "shflForce.z = real_shfl(shflForce.z, tgx+1);\n";
     if (context.getHasConstantPH())
-        shuffleWarpData << "shflPhi = real_shfl(shflPhi, tgx+1);\n";
+        shuffleWarpData << "if (tileHasTitratable) shflPhi = real_shfl(shflPhi, tgx+1);\n";
     for (const ComputeParameterInfo& param : params) {
         if (param.getNumComponents() == 1)
             shuffleWarpData<<"shfl"<<param.getName()<<"=real_shfl(shfl"<<param.getName()<<", tgx+1);\n";

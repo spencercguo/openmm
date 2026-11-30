@@ -75,7 +75,7 @@
 #endif
     dEdR += includeInteraction ? tempForce*invR*invR : 0;
 #if COMPUTE_ELECTROSTATIC_POTENTIAL && HAS_COULOMB
-    if (includeInteraction) {
+    if (includeInteraction && tileHasTitratable) {
         real dPhi = ONE_4PI_EPS0*erfcAlphaR*invR;
         dPhi1 = CHARGE2*dPhi;
         dPhi2 = CHARGE1*dPhi;
@@ -113,7 +113,7 @@
     tempForce += prefactor*(invR - 2.0f*REACTION_FIELD_K*r2);
     tempEnergy += includeInteraction ? prefactor*(invR + REACTION_FIELD_K*r2 - REACTION_FIELD_C) : 0;
     #if COMPUTE_ELECTROSTATIC_POTENTIAL
-    if (includeInteraction) {
+    if (includeInteraction && tileHasTitratable) {
         real dPhi = ONE_4PI_EPS0*(invR + REACTION_FIELD_K*r2 - REACTION_FIELD_C);
         dPhi1 = CHARGE2*dPhi;
         dPhi2 = CHARGE1*dPhi;
@@ -124,7 +124,7 @@
     tempForce += prefactor;
     tempEnergy += includeInteraction ? prefactor : 0;
     #if COMPUTE_ELECTROSTATIC_POTENTIAL
-    if (includeInteraction) {
+    if (includeInteraction && tileHasTitratable) {
         real dPhi = ONE_4PI_EPS0*invR;
         dPhi1 = CHARGE2*dPhi;
         dPhi2 = CHARGE1*dPhi;

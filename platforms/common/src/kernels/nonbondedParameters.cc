@@ -133,12 +133,16 @@ KERNEL void computePlasmaCorrection(GLOBAL real* RESTRICT chargeBuffer, GLOBAL m
 
 #ifdef HAS_CONSTANT_PH
 /**
- * Scatter GPU-updated titratable charges directly into baseParticleParams and posq/charge.
+ * Scatter GPU-updated titratable charges directly into baseParticleParams and posq/charge,
+ * and update totalChargeBuffer[0] = fixedTotalCharge + sum(titratableCharges).
  */
 KERNEL void scatterTitratableCharges(int numTitratable, GLOBAL const int* RESTRICT titratableAtoms,
         GLOBAL const real* RESTRICT titratableCharges, GLOBAL float4* RESTRICT baseParticleParams,
-        GLOBAL real4* RESTRICT posq, GLOBAL real* RESTRICT charge) {
-    for (int i = GLOBAL_ID; i < numTitratable; i += GLOBAL_SIZE) {
+        GLOBAL real4* RESTRICT posq, GLOBAL real* RESTRICT charge,
+        real fixedTotalCharge, GLOBAL real* RESTRICT totalChargeBuffer) {
+    LOCAL real temp[WORK_GROUP_SIZE];
+    real sumQ = 0;
+    for (int i = LOCAL_ID; i < numTitratable; i += LOCAL_SIZE) {
         int atom = titratableAtoms[i];
         real q = titratableCharges[i];
         baseParticleParams[atom].x = (float) q;
@@ -147,7 +151,16 @@ KERNEL void scatterTitratableCharges(int numTitratable, GLOBAL const int* RESTRI
 #else
         charge[atom] = q;
 #endif
+        sumQ += q;
     }
+    temp[LOCAL_ID] = sumQ;
+    for (int i = 1; i < WORK_GROUP_SIZE; i *= 2) {
+        SYNC_THREADS;
+        if (LOCAL_ID%(i*2) == 0 && LOCAL_ID+i < WORK_GROUP_SIZE)
+            temp[LOCAL_ID] += temp[LOCAL_ID+i];
+    }
+    if (LOCAL_ID == 0)
+        totalChargeBuffer[0] = fixedTotalCharge + temp[0];
 }
 
 /**
@@ -177,17 +190,74 @@ KERNEL void updateScaled14Exceptions(int numScaled14, GLOBAL const int4* RESTRIC
 }
 
 /**
+ * Update reciprocal exclusion charge products only for exclusions involving titratable atoms.
+ */
+KERNEL void updateTitratableExclusions(int numTitExclusions, GLOBAL const int4* RESTRICT titExclusions,
+        GLOBAL const real4* RESTRICT posq, GLOBAL const real* RESTRICT charge,
+        GLOBAL float4* RESTRICT exclusionParams) {
+    for (int i = GLOBAL_ID; i < numTitExclusions; i += GLOBAL_SIZE) {
+        int4 info = titExclusions[i];
+        int slot = info.x;
+        int atom1 = info.y;
+        int atom2 = info.z;
+#ifdef USE_POSQ_CHARGES
+        real chargeProd = posq[atom1].w * posq[atom2].w;
+#else
+        real chargeProd = charge[atom1] * charge[atom2];
+#endif
+        exclusionParams[slot].x = (float) (ONE_4PI_EPS0 * chargeProd);
+    }
+}
+
+#ifdef INCLUDE_EWALD
+/**
+ * Add Ewald/PME self-energy of titratable atoms and neutralizing plasma correction to energyBuffer[0].
+ */
+KERNEL void addConstantPHEwaldEnergy(int numTitratable, GLOBAL const int* RESTRICT titratableAtoms,
+        GLOBAL const real4* RESTRICT posq, GLOBAL const real* RESTRICT charge,
+        GLOBAL const real* RESTRICT totalChargeBuffer, GLOBAL mixed* RESTRICT energyBuffer,
+        real alpha, real volume) {
+    LOCAL mixed temp[WORK_GROUP_SIZE];
+    mixed titSelfEnergy = 0;
+    for (int i = LOCAL_ID; i < numTitratable; i += LOCAL_SIZE) {
+        int atom = titratableAtoms[i];
+#ifdef USE_POSQ_CHARGES
+        real q = posq[atom].w;
+#else
+        real q = charge[atom];
+#endif
+        titSelfEnergy -= EWALD_SELF_ENERGY_SCALE * q * q;
+    }
+    temp[LOCAL_ID] = titSelfEnergy;
+    for (int i = 1; i < WORK_GROUP_SIZE; i *= 2) {
+        SYNC_THREADS;
+        if (LOCAL_ID%(i*2) == 0 && LOCAL_ID+i < WORK_GROUP_SIZE)
+            temp[LOCAL_ID] += temp[LOCAL_ID+i];
+    }
+    if (LOCAL_ID == 0) {
+        real qTot = totalChargeBuffer[0];
+        energyBuffer[0] += temp[0] - qTot*qTot/(8*EPSILON0*volume*alpha*alpha);
+    }
+}
+#endif
+
+/**
  * Accumulate scaled 1-4 exception contributions to per-atom electrostatic potential phiBuffer.
  */
 KERNEL void addScaled14Potentials(int numScaled14, GLOBAL const int4* RESTRICT scaled14Atoms,
         GLOBAL const real* RESTRICT scaled14Scales, GLOBAL const real4* RESTRICT posq,
         GLOBAL const real* RESTRICT charge, GLOBAL mm_ulong* RESTRICT phiBuffer,
+        GLOBAL const int* RESTRICT isTitratable,
         real4 periodicBoxSize, real4 invPeriodicBoxSize, real4 periodicBoxVecX,
         real4 periodicBoxVecY, real4 periodicBoxVecZ) {
     for (int i = GLOBAL_ID; i < numScaled14; i += GLOBAL_SIZE) {
         int4 info = scaled14Atoms[i];
         int atom1 = info.y;
         int atom2 = info.z;
+        int tit1 = isTitratable[atom1];
+        int tit2 = isTitratable[atom2];
+        if (tit1 == 0 && tit2 == 0)
+            continue;
         real scale14 = scaled14Scales[i];
         real4 pos1 = posq[atom1];
         real4 pos2 = posq[atom2];
@@ -206,21 +276,23 @@ KERNEL void addScaled14Potentials(int numScaled14, GLOBAL const int4* RESTRICT s
 #endif
         real invR = RSQRT(delta.x*delta.x + delta.y*delta.y + delta.z*delta.z);
         real pref = ONE_4PI_EPS0 * scale14 * invR;
-        if (q2 != 0)
+        if (tit1 != 0 && q2 != 0)
             ATOMIC_ADD(&phiBuffer[atom1], (mm_ulong) realToFixedPoint(pref * q2));
-        if (q1 != 0)
+        if (tit2 != 0 && q1 != 0)
             ATOMIC_ADD(&phiBuffer[atom2], (mm_ulong) realToFixedPoint(pref * q1));
     }
 }
 
 /**
- * Accumulate Ewald/PME self-energy and neutralizing plasma contributions to phiBuffer.
+ * Accumulate Ewald/PME self-energy and neutralizing plasma contributions to phiBuffer for titratable atoms.
  */
-KERNEL void addSelfAndPlasmaPotentials(int numAtoms, real selfCoeff, GLOBAL const real* RESTRICT totalChargeBuffer,
+KERNEL void addSelfAndPlasmaPotentials(int numTitratable, GLOBAL const int* RESTRICT titratableAtoms,
+        real selfCoeff, GLOBAL const real* RESTRICT totalChargeBuffer,
         real plasmaFactor, GLOBAL const real4* RESTRICT posq, GLOBAL const real* RESTRICT charge,
         GLOBAL mm_ulong* RESTRICT phiBuffer) {
     real plasmaCoeff = totalChargeBuffer[0] * plasmaFactor;
-    for (int atom = GLOBAL_ID; atom < numAtoms; atom += GLOBAL_SIZE) {
+    for (int i = GLOBAL_ID; i < numTitratable; i += GLOBAL_SIZE) {
+        int atom = titratableAtoms[i];
 #ifdef USE_POSQ_CHARGES
         real q = posq[atom].w;
 #else

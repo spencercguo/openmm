@@ -294,7 +294,8 @@ KERNEL void gridInterpolateForce(GLOBAL const real4* RESTRICT posq, GLOBAL mm_ul
         real q = CHARGE*EPSILON_FACTOR;
 #endif
 #if defined(COMPUTE_ELECTROSTATIC_POTENTIAL) && !defined(USE_LJPME)
-        if (q == 0 && isTitratable[atom] == 0)
+        const int atomIsTitratable = isTitratable[atom];
+        if (q == 0 && atomIsTitratable == 0)
             continue;
 #else
         if (q == 0)
@@ -363,11 +364,12 @@ KERNEL void gridInterpolateForce(GLOBAL const real4* RESTRICT posq, GLOBAL mm_ul
             force.y += dx*yzDerivY;
             force.z += dx*yzDerivZ;
 #if defined(COMPUTE_ELECTROSTATIC_POTENTIAL) && !defined(USE_LJPME)
-            phi += dx*yzValue;
+            if (atomIsTitratable != 0)
+                phi += dx*yzValue;
 #endif
         }
 #if defined(COMPUTE_ELECTROSTATIC_POTENTIAL) && !defined(USE_LJPME)
-        if (phi != 0)
+        if (atomIsTitratable != 0 && phi != 0)
             ATOMIC_ADD(&phiBuffer[atom], (mm_ulong) realToFixedPoint(phi*EPSILON_FACTOR));
         if (q != 0) {
 #endif

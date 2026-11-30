@@ -690,7 +690,7 @@ hipFunction_t HipNonbondedUtilities::createInteractionKernel(const string& sourc
     shuffleWarpData << "shflPosq = warpRotateLeft(shflPosq);\n";
     shuffleWarpData << "shflForce = warpRotateLeft(shflForce);\n";
     if (context.getHasConstantPH())
-        shuffleWarpData << "shflPhi = warpRotateLeft(shflPhi);\n";
+        shuffleWarpData << "if (tileHasTitratable) shflPhi = warpRotateLeft(shflPhi);\n";
     for (const ComputeParameterInfo& param : params) {
         shuffleWarpData<<"shfl"<<param.getName()<<"=warpRotateLeft(shfl"<<param.getName()<<");\n";
     }

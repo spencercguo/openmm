@@ -362,6 +362,8 @@ public:
     /**
      * Get the electrostatic potential dV_elec/dq_i (in kJ/(mol*e)) for every
      * particle in the System from the most recent force evaluation in a Context.
+     * Note: Values are guaranteed for titratable and buffer particles; non-titratable
+     * particles may be zero on GPU platforms.
      *
      * @param context          the Context from which to retrieve the potentials
      * @param[out] potentials  the per-particle electrostatic potentials (in kJ/(mol*e))

@@ -46,8 +46,8 @@ namespace OpenMM {
 class CommonCalcNonbondedForceKernel : public CalcNonbondedForceKernel {
 public:
     CommonCalcNonbondedForceKernel(std::string name, const Platform& platform, ComputeContext& cc, const System& system) : CalcNonbondedForceKernel(name, platform),
-            hasInitializedKernel(false), cc(cc), pmeio(NULL), stepsToSort(0), hasConstantPH(false),
-            nonbondedDirectComputedThisStep(false), nonbondedReciprocalComputedThisStep(false) {
+            hasInitializedKernel(false), cc(cc), pmeio(NULL), fixedTotalCharge(0.0), fixedEwaldSelfEnergy(0.0), stepsToSort(0),
+            hasConstantPH(false), nonbondedDirectComputedThisStep(false), nonbondedReciprocalComputedThisStep(false) {
     }
     ~CommonCalcNonbondedForceKernel();
     /**
@@ -125,7 +125,14 @@ private:
         int origAtom2;
         double coulomb14Scale;
     };
+    struct TitratableExclusionEntry {
+        int slot;
+        int origAtom1;
+        int origAtom2;
+    };
     void ensureKernelsInitialized();
+    void recomputeFixedConstantPHSums();
+    void uploadTotalChargeBuffer();
     ComputeContext& cc;
     ForceInfo* info;
     bool hasInitializedKernel;
@@ -155,6 +162,8 @@ private:
     ComputeArray totalChargeBuffer;
     ComputeArray scaled14Atoms;
     ComputeArray scaled14Scales;
+    ComputeArray titratableAtomsNb;
+    ComputeArray titratableExclusionsDev;
     ComputeSort sort;
     ComputeQueue pmeQueue;
     ComputeEvent pmeSyncEvent, paramsSyncEvent;
@@ -163,8 +172,8 @@ private:
     PmeIO* pmeio;
     SyncQueuePostComputation* syncQueue;
     ComputeKernel computeParamsKernel, computeExclusionParamsKernel, computePlasmaCorrectionKernel;
-    ComputeKernel scatterTitratableChargesKernel, updateScaled14ExceptionsKernel;
-    ComputeKernel addScaled14PotentialsKernel, addSelfAndPlasmaPotentialsKernel;
+    ComputeKernel scatterTitratableChargesKernel, updateScaled14ExceptionsKernel, updateTitratableExclusionsKernel;
+    ComputeKernel addScaled14PotentialsKernel, addSelfAndPlasmaPotentialsKernel, addConstantPHEwaldEnergyKernel;
     ComputeKernel ewaldSumsKernel, ewaldForcesKernel;
     ComputeKernel pmeGridIndexKernel, pmeDispersionGridIndexKernel;
     ComputeKernel pmeSpreadChargeKernel, pmeDispersionSpreadChargeKernel;
@@ -175,12 +184,16 @@ private:
     std::map<std::string, std::string> pmeDefines;
     std::vector<std::pair<int, int> > exceptionAtoms;
     std::vector<Scaled14Entry> scaled14Entries;
+    std::vector<TitratableExclusionEntry> titratableExclusionEntries;
+    std::vector<int> titratableOrigAtoms;
+    std::vector<char> isTitratableOrig;
     std::vector<std::string> paramNames;
     std::map<std::string, int> paramIndices;
     std::map<std::string, double> paramValues;
     std::vector<int> exceptionIndex, exceptions;
     std::vector<mm_float4> baseParticleParamVec, baseExceptionParamsVec;
     double dispersionCoefficient, alpha, dispersionAlpha;
+    double fixedTotalCharge, fixedEwaldSelfEnergy;
     Fixed<30> ewaldSelfEnergy, totalCharge;
     int gridSizeX, gridSizeY, gridSizeZ;
     int dispersionGridSizeX, dispersionGridSizeY, dispersionGridSizeZ;

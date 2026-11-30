@@ -29,17 +29,21 @@ else {
 }
 #if COMPUTE_ELECTROSTATIC_POTENTIAL
 {
+    const int tit1 = IS_TITRATABLE[atom1];
+    const int tit2 = IS_TITRATABLE[atom2];
+    if (tit1 != 0 || tit2 != 0) {
 #if USE_POSQ_CHARGES
-    real q1 = pos1.w;
-    real q2 = pos2.w;
+        real q1 = pos1.w;
+        real q2 = pos2.w;
 #else
-    real q1 = CHARGES[atom1];
-    real q2 = CHARGES[atom2];
+        real q1 = CHARGES[atom1];
+        real q2 = CHARGES[atom2];
 #endif
-    if (q2 != 0)
-        ATOMIC_ADD(&PHI_BUFFER[atom1], (mm_ulong) realToFixedPoint(-dPhi*q2));
-    if (q1 != 0)
-        ATOMIC_ADD(&PHI_BUFFER[atom2], (mm_ulong) realToFixedPoint(-dPhi*q1));
+        if (tit1 != 0 && q2 != 0)
+            ATOMIC_ADD(&PHI_BUFFER[atom1], (mm_ulong) realToFixedPoint(-dPhi*q2));
+        if (tit2 != 0 && q1 != 0)
+            ATOMIC_ADD(&PHI_BUFFER[atom2], (mm_ulong) realToFixedPoint(-dPhi*q1));
+    }
 }
 #endif
 #if DO_LJPME

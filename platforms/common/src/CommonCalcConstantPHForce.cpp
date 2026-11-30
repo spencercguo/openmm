@@ -217,6 +217,7 @@ void CommonCalcConstantPHForceKernel::initialize(const System& system, const Con
     if (!cc.getElectrostaticPotential().isInitialized()) {
         cc.getElectrostaticPotential().initialize<unsigned long long>(cc, cc.getPaddedNumAtoms(), "electrostaticPotential");
         cc.clearBuffer(cc.getElectrostaticPotential());
+        cc.addAutoclearBuffer(cc.getElectrostaticPotential());
     }
     if (!cc.getIsTitratableAtom().isInitialized()) {
         cc.getIsTitratableAtom().initialize<int>(cc, cc.getPaddedNumAtoms(), "isTitratableAtom");

@@ -112,6 +112,10 @@ KERNEL void computeNonbonded(
         real phi1 = 0.0f;
 #endif
         unsigned int atom1 = x*TILE_SIZE + tgx;
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+        const int isTit1 = isTitratable[atom1];
+        int isTit2 = 0;
+#endif
         real4 posq1 = posq[atom1];
         LOAD_ATOM1_PARAMETERS
 #ifdef USE_EXCLUSIONS
@@ -120,6 +124,9 @@ KERNEL void computeNonbonded(
         const bool hasExclusions = true;
         if (x == y) {
             // This tile is on the diagonal.
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+            const bool tileHasTitratable = (isTit1 != 0);
+#endif
             localPosq[LOCAL_ID] = posq1;
             SYNC_WARPS;
             for (unsigned int j = 0; j < TILE_SIZE; j++) {
@@ -152,7 +159,8 @@ KERNEL void computeNonbonded(
                 COMPUTE_INTERACTION
                 energy += 0.5f*tempEnergy;
 #ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-                phi1 += dPhi1;
+                if (tileHasTitratable)
+                    phi1 += dPhi1;
 #endif
 #ifdef INCLUDE_FORCES
 #ifdef USE_SYMMETRIC
@@ -177,7 +185,11 @@ KERNEL void computeNonbonded(
             localPosq[LOCAL_ID] = posq[j];
             localForce[LOCAL_ID] = 0.0f;
 #ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-            localPhi[LOCAL_ID] = 0.0f;
+            isTit2 = isTitratable[j];
+            unsigned int tileTitFlags = BALLOT(isTit1 != 0 || isTit2 != 0);
+            const bool tileHasTitratable = (tileTitFlags != 0);
+            if (tileHasTitratable)
+                localPhi[LOCAL_ID] = 0.0f;
 #endif
             SYNC_WARPS;
 #ifdef USE_EXCLUSIONS
@@ -214,8 +226,10 @@ KERNEL void computeNonbonded(
                 COMPUTE_INTERACTION
                 energy += tempEnergy;
 #ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-                phi1 += dPhi1;
-                localPhi[tbx+tj] += dPhi2;
+                if (tileHasTitratable) {
+                    phi1 += dPhi1;
+                    localPhi[tbx+tj] += dPhi2;
+                }
 #endif
 #ifdef INCLUDE_FORCES
 #ifdef USE_SYMMETRIC
@@ -243,7 +257,7 @@ KERNEL void computeNonbonded(
             ATOMIC_ADD(&forceBuffers[offset+2*PADDED_NUM_ATOMS], static_cast<mm_ulong>(realToFixedPoint(localForce[LOCAL_ID].z)));
 #endif
 #ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-            if (localPhi[LOCAL_ID] != 0)
+            if (isTit2 != 0 && localPhi[LOCAL_ID] != 0)
                 ATOMIC_ADD(&phiBuffer[offset], static_cast<mm_ulong>(realToFixedPoint(localPhi[LOCAL_ID])));
 #endif
         }
@@ -255,7 +269,7 @@ KERNEL void computeNonbonded(
         ATOMIC_ADD(&forceBuffers[offset+2*PADDED_NUM_ATOMS], static_cast<mm_ulong>(realToFixedPoint(force.z)));
 #endif
 #ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-        if (phi1 != 0)
+        if (isTit1 != 0 && phi1 != 0)
             ATOMIC_ADD(&phiBuffer[x*TILE_SIZE + tgx], static_cast<mm_ulong>(realToFixedPoint(phi1)));
 #endif
     }
@@ -338,7 +352,12 @@ KERNEL void computeNonbonded(
             atomIndices[LOCAL_ID] = j;
             localForce[LOCAL_ID] = 0.0f;
 #ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-            localPhi[LOCAL_ID] = 0.0f;
+            const int isTit1 = isTitratable[atom1];
+            const int isTit2 = (j < PADDED_NUM_ATOMS ? isTitratable[j] : 0);
+            unsigned int tileTitFlags = BALLOT(isTit1 != 0 || isTit2 != 0);
+            const bool tileHasTitratable = (tileTitFlags != 0);
+            if (tileHasTitratable)
+                localPhi[LOCAL_ID] = 0.0f;
 #endif
             if (j < PADDED_NUM_ATOMS) {
                 // Load position of atom j from global memory
@@ -384,8 +403,10 @@ KERNEL void computeNonbonded(
                     COMPUTE_INTERACTION
                     energy += tempEnergy;
 #ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-                    phi1 += dPhi1;
-                    localPhi[tbx+tj] += dPhi2;
+                    if (tileHasTitratable) {
+                        phi1 += dPhi1;
+                        localPhi[tbx+tj] += dPhi2;
+                    }
 #endif
 #ifdef INCLUDE_FORCES
 #ifdef USE_SYMMETRIC
@@ -436,8 +457,10 @@ KERNEL void computeNonbonded(
                     COMPUTE_INTERACTION
                     energy += tempEnergy;
 #ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-                    phi1 += dPhi1;
-                    localPhi[tbx+tj] += dPhi2;
+                    if (tileHasTitratable) {
+                        phi1 += dPhi1;
+                        localPhi[tbx+tj] += dPhi2;
+                    }
 #endif
 #ifdef INCLUDE_FORCES
 #ifdef USE_SYMMETRIC
@@ -471,14 +494,14 @@ KERNEL void computeNonbonded(
             }
 #endif
 #ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-            if (phi1 != 0)
+            if (isTit1 != 0 && phi1 != 0)
                 ATOMIC_ADD(&phiBuffer[atom1], static_cast<mm_ulong>(realToFixedPoint(phi1)));
 #ifdef USE_NEIGHBOR_LIST
             unsigned int phiAtom2 = atomIndices[LOCAL_ID];
 #else
             unsigned int phiAtom2 = y*TILE_SIZE + tgx;
 #endif
-            if (phiAtom2 < PADDED_NUM_ATOMS && localPhi[LOCAL_ID] != 0)
+            if (isTit2 != 0 && phiAtom2 < PADDED_NUM_ATOMS && localPhi[LOCAL_ID] != 0)
                 ATOMIC_ADD(&phiBuffer[phiAtom2], static_cast<mm_ulong>(realToFixedPoint(localPhi[LOCAL_ID])));
 #endif
         }
@@ -513,6 +536,9 @@ KERNEL void computeNonbonded(
         real3 dEdR2 = make_real3(0);
 #endif
 #ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+        const int isTit1 = isTitratable[atom1];
+        const int isTit2 = isTitratable[atom2];
+        const bool tileHasTitratable = (isTit1 != 0 || isTit2 != 0);
         real dPhi1 = 0.0f;
         real dPhi2 = 0.0f;
 #endif
@@ -523,8 +549,10 @@ KERNEL void computeNonbonded(
         COMPUTE_INTERACTION
         energy += tempEnergy;
 #ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-        saveSinglePhi(atom1, dPhi1, phiBuffer);
-        saveSinglePhi(atom2, dPhi2, phiBuffer);
+        if (isTit1 != 0)
+            saveSinglePhi(atom1, dPhi1, phiBuffer);
+        if (isTit2 != 0)
+            saveSinglePhi(atom2, dPhi2, phiBuffer);
 #endif
 #ifdef INCLUDE_FORCES
 #ifdef USE_SYMMETRIC

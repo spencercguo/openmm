@@ -123,25 +123,49 @@ private:
 
 class CommonCalcNonbondedForceKernel::ConstantPHReorderListener : public ComputeContext::ReorderListener {
 public:
-    ConstantPHReorderListener(ComputeContext& cc, const vector<Scaled14Entry>& entries, ComputeArray& scaled14Atoms) :
-            cc(cc), entries(entries), scaled14Atoms(scaled14Atoms) {
+    ConstantPHReorderListener(ComputeContext& cc,
+                              const vector<Scaled14Entry>& entries,
+                              ComputeArray& scaled14Atoms,
+                              const vector<int>& titratableOrigAtoms,
+                              ComputeArray& titratableAtomsNb,
+                              const vector<TitratableExclusionEntry>& titExclEntries,
+                              ComputeArray& titratableExclusionsDev) :
+            cc(cc), entries(entries), scaled14Atoms(scaled14Atoms),
+            titratableOrigAtoms(titratableOrigAtoms), titratableAtomsNb(titratableAtomsNb),
+            titExclEntries(titExclEntries), titratableExclusionsDev(titratableExclusionsDev) {
     }
     void execute() override {
-        if (entries.empty())
-            return;
         const vector<int>& order = cc.getAtomIndex();
         vector<int> invOrder(cc.getNumAtoms());
         for (int devIdx = 0; devIdx < cc.getNumAtoms(); devIdx++)
             invOrder[order[devIdx]] = devIdx;
-        vector<mm_int4> atomsVec(entries.size());
-        for (size_t i = 0; i < entries.size(); i++)
-            atomsVec[i] = mm_int4(entries[i].slot, invOrder[entries[i].origAtom1], invOrder[entries[i].origAtom2], 0);
-        scaled14Atoms.upload(atomsVec);
+        if (!entries.empty()) {
+            vector<mm_int4> atomsVec(entries.size());
+            for (size_t i = 0; i < entries.size(); i++)
+                atomsVec[i] = mm_int4(entries[i].slot, invOrder[entries[i].origAtom1], invOrder[entries[i].origAtom2], 0);
+            scaled14Atoms.upload(atomsVec);
+        }
+        if (!titratableOrigAtoms.empty()) {
+            vector<int> titVec(titratableOrigAtoms.size());
+            for (size_t i = 0; i < titratableOrigAtoms.size(); i++)
+                titVec[i] = invOrder[titratableOrigAtoms[i]];
+            titratableAtomsNb.upload(titVec);
+        }
+        if (!titExclEntries.empty()) {
+            vector<mm_int4> exclVec(titExclEntries.size());
+            for (size_t i = 0; i < titExclEntries.size(); i++)
+                exclVec[i] = mm_int4(titExclEntries[i].slot, invOrder[titExclEntries[i].origAtom1], invOrder[titExclEntries[i].origAtom2], 0);
+            titratableExclusionsDev.upload(exclVec);
+        }
     }
 private:
     ComputeContext& cc;
     const vector<Scaled14Entry>& entries;
     ComputeArray& scaled14Atoms;
+    const vector<int>& titratableOrigAtoms;
+    ComputeArray& titratableAtomsNb;
+    const vector<TitratableExclusionEntry>& titExclEntries;
+    ComputeArray& titratableExclusionsDev;
 };
 
 class CommonCalcNonbondedForceKernel::PmeIO : public CalcPmeReciprocalForceKernel::IO {
@@ -269,11 +293,14 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
     }
     hasConstantPH = (cphForce != nullptr);
     map<pair<int, int>, double> scaled14ScaleMap;
+    titratableOrigAtoms.clear();
+    isTitratableOrig.assign(force.getNumParticles(), 0);
     if (hasConstantPH) {
         cc.setHasConstantPH(true);
         if (!cc.getElectrostaticPotential().isInitialized()) {
             cc.getElectrostaticPotential().initialize<unsigned long long>(cc, cc.getPaddedNumAtoms(), "electrostaticPotential");
             cc.clearBuffer(cc.getElectrostaticPotential());
+            cc.addAutoclearBuffer(cc.getElectrostaticPotential());
         }
         if (!cc.getIsTitratableAtom().isInitialized()) {
             cc.getIsTitratableAtom().initialize<int>(cc, cc.getPaddedNumAtoms(), "isTitratableAtom");
@@ -284,6 +311,20 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
             double s14 = 0.0;
             cphForce->getScaled14ExceptionParameters(i, p1, p2, s14);
             scaled14ScaleMap[make_pair(min(p1, p2), max(p1, p2))] = s14;
+        }
+        for (int s = 0; s < cphForce->getNumSites(); s++) {
+            int typeIndex = 0, chargeGroup = 0, bufMult = 1;
+            double barrier = 0.0;
+            bool isBuf = false;
+            vector<int> particles;
+            vector<double> initLam;
+            cphForce->getSiteParameters(s, typeIndex, particles, initLam, barrier, chargeGroup, isBuf, bufMult);
+            for (int p : particles) {
+                if (p >= 0 && p < (int) isTitratableOrig.size() && !isTitratableOrig[p]) {
+                    isTitratableOrig[p] = 1;
+                    titratableOrigAtoms.push_back(p);
+                }
+            }
         }
     }
 
@@ -660,6 +701,7 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
 
     // Add code to subtract off the reciprocal part of excluded interactions.
 
+    titratableExclusionEntries.clear();
     if ((nonbondedMethod == Ewald || nonbondedMethod == PME || nonbondedMethod == LJPME) && pmeio == NULL) {
         int numContexts = cc.getNumContexts();
         int startIndex = cc.getContextIndex()*force.getNumExceptions()/numContexts;
@@ -673,11 +715,22 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
             vector<mm_int2> exclusionAtomsVec(numExclusions);
             for (int i = 0; i < numExclusions; i++) {
                 int j = i+startIndex;
-                exclusionAtomsVec[i] = mm_int2(exclusions[j].first, exclusions[j].second);
-                atoms[i][0] = exclusions[j].first;
-                atoms[i][1] = exclusions[j].second;
+                int a1 = exclusions[j].first;
+                int a2 = exclusions[j].second;
+                exclusionAtomsVec[i] = mm_int2(a1, a2);
+                atoms[i][0] = a1;
+                atoms[i][1] = a2;
+                if (hasConstantPH && (isTitratableOrig[a1] || isTitratableOrig[a2]))
+                    titratableExclusionEntries.push_back({i, a1, a2});
             }
             exclusionAtoms.upload(exclusionAtomsVec);
+            if (!titratableExclusionEntries.empty()) {
+                titratableExclusionsDev.initialize<mm_int4>(cc, titratableExclusionEntries.size(), "titratableExclusions");
+                vector<mm_int4> titExclVec(titratableExclusionEntries.size());
+                for (size_t i = 0; i < titratableExclusionEntries.size(); i++)
+                    titExclVec[i] = mm_int4(titratableExclusionEntries[i].slot, titratableExclusionEntries[i].origAtom1, titratableExclusionEntries[i].origAtom2, 0);
+                titratableExclusionsDev.upload(titExclVec);
+            }
             map<string, string> replacements;
             replacements["PARAMS"] = cc.getBondedUtilities().addArgument(exclusionParams, "float4");
             replacements["EWALD_ALPHA"] = cc.doubleToString(alpha);
@@ -689,6 +742,7 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
             replacements["ONE_4PI_EPS0"] = cc.doubleToString(ONE_4PI_EPS0);
             if (hasConstantPH) {
                 replacements["PHI_BUFFER"] = cc.getBondedUtilities().addArgument(cc.getElectrostaticPotential(), "mm_ulong");
+                replacements["IS_TITRATABLE"] = cc.getBondedUtilities().addArgument(cc.getIsTitratableAtom(), "int");
                 if (!usePosqCharges)
                     replacements["CHARGES"] = cc.getBondedUtilities().addArgument(charges, cc.getUseDoublePrecision() ? "double" : "float");
             }
@@ -725,8 +779,10 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
     source = cc.replaceStrings(source, replacements);
     if (force.getIncludeDirectSpace())
         cc.getNonbondedUtilities().addInteraction(useCutoff, usePeriodic, true, force.getCutoffDistance(), exclusionList, source, force.getForceGroup(), numParticles > 3000, true);
-    if (hasConstantPH)
+    if (hasConstantPH) {
         cc.getNonbondedUtilities().addArgument(ComputeParameterInfo(cc.getElectrostaticPotential(), "phiBuffer", "mm_ulong", 1, false));
+        cc.getNonbondedUtilities().addArgument(ComputeParameterInfo(cc.getIsTitratableAtom(), "isTitratable", "int", 1, true));
+    }
 
     // Initialize the exceptions.
 
@@ -765,13 +821,23 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
             }
             scaled14Atoms.upload(s14AtomsVec);
             scaled14Scales.upload(s14ScalesVec, true);
-            cc.addReorderListener(new ConstantPHReorderListener(cc, scaled14Entries, scaled14Atoms));
         }
         map<string, string> replacements;
         replacements["APPLY_PERIODIC"] = (usePeriodic && force.getExceptionsUsePeriodicBoundaryConditions() ? "1" : "0");
         replacements["PARAMS"] = cc.getBondedUtilities().addArgument(exceptionParams, "float4");
         if (force.getIncludeDirectSpace())
             cc.getBondedUtilities().addInteraction(atoms, cc.replaceStrings(CommonKernelSources::nonbondedExceptions, replacements), force.getForceGroup());
+    }
+    if (hasConstantPH) {
+        titratableAtomsNb.initialize<int>(cc, max(1, (int) titratableOrigAtoms.size()), "titratableAtomsNb");
+        vector<int> titVec(max(1, (int) titratableOrigAtoms.size()), 0);
+        for (size_t i = 0; i < titratableOrigAtoms.size(); i++)
+            titVec[i] = titratableOrigAtoms[i];
+        titratableAtomsNb.upload(titVec);
+        cc.addReorderListener(new ConstantPHReorderListener(
+                cc, scaled14Entries, scaled14Atoms,
+                titratableOrigAtoms, titratableAtomsNb,
+                titratableExclusionEntries, titratableExclusionsDev));
     }
 
     // Initialize parameter offsets.
@@ -832,6 +898,10 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
     cc.clearBuffer(chargeBuffer);
     totalChargeBuffer.initialize(cc, 1, cc.getUseDoublePrecision() ? sizeof(double) : sizeof(float), "totalChargeBuffer");
     cc.clearBuffer(totalChargeBuffer);
+    if (hasConstantPH) {
+        recomputeFixedConstantPHSums();
+        uploadTotalChargeBuffer();
+    }
     recomputeParams = true;
 
     // Initialize the kernel for updating parameters.
@@ -846,7 +916,11 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
             updateScaled14ExceptionsKernel = program->createKernel("updateScaled14Exceptions");
             addScaled14PotentialsKernel = program->createKernel("addScaled14Potentials");
         }
+        if (!titratableExclusionEntries.empty())
+            updateTitratableExclusionsKernel = program->createKernel("updateTitratableExclusions");
         addSelfAndPlasmaPotentialsKernel = program->createKernel("addSelfAndPlasmaPotentials");
+        if (paramsDefines.count("INCLUDE_EWALD") > 0)
+            addConstantPHEwaldEnergyKernel = program->createKernel("addConstantPHEwaldEnergy");
 
         cc.setUpdateNonbondedChargesFromHostCallback([this](const vector<double>& origCharges) {
             ContextSelector selector(cc);
@@ -871,6 +945,8 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
                     baseExceptionParamsVec[entry.slot].x = (float) (entry.coulomb14Scale * origCharges[entry.origAtom1] * origCharges[entry.origAtom2]);
                 baseExceptionParams.upload(baseExceptionParamsVec);
             }
+            recomputeFixedConstantPHSums();
+            uploadTotalChargeBuffer();
             recomputeParams = true;
         });
 
@@ -881,35 +957,42 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
                 scatterTitratableChargesKernel->setArg(0, numTitratable);
                 scatterTitratableChargesKernel->setArg(1, titratableAtomsDev);
                 scatterTitratableChargesKernel->setArg(2, titratableChargesDev);
-                scatterTitratableChargesKernel->execute(numTitratable);
+                if (cc.getUseDoublePrecision())
+                    scatterTitratableChargesKernel->setArg(6, fixedTotalCharge);
+                else
+                    scatterTitratableChargesKernel->setArg(6, (float) fixedTotalCharge);
+                scatterTitratableChargesKernel->execute(ComputeContext::ThreadBlockSize, ComputeContext::ThreadBlockSize);
             }
             if (!scaled14Entries.empty())
                 updateScaled14ExceptionsKernel->execute((int) scaled14Entries.size());
-            recomputeParams = true;
+            if (exclusionParams.isInitialized() && !titratableExclusionEntries.empty())
+                updateTitratableExclusionsKernel->execute((int) titratableExclusionEntries.size());
+            if (hasOffsets)
+                recomputeParams = true;
         });
 
         cc.setFinalizeNonbondedPhiCallback([this]() {
             ContextSelector selector(cc);
             ensureKernelsInitialized();
             if (nonbondedDirectComputedThisStep && !scaled14Entries.empty()) {
-                setPeriodicBoxArgs(cc, addScaled14PotentialsKernel, 6);
+                setPeriodicBoxArgs(cc, addScaled14PotentialsKernel, 7);
                 addScaled14PotentialsKernel->execute((int) scaled14Entries.size());
             }
-            if (nonbondedReciprocalComputedThisStep && (pmeGrid1.isInitialized() || cosSinSums.isInitialized())) {
+            if (nonbondedReciprocalComputedThisStep && !titratableOrigAtoms.empty() && (pmeGrid1.isInitialized() || cosSinSums.isInitialized())) {
                 Vec3 a, b, c;
                 cc.getPeriodicBoxVectors(a, b, c);
                 double volume = a[0]*b[1]*c[2];
                 double selfCoeff = -2.0*ONE_4PI_EPS0*alpha/sqrt(M_PI);
                 double plasmaFactor = -1.0/(4.0*EPSILON0*volume*alpha*alpha);
                 if (cc.getUseDoublePrecision()) {
-                    addSelfAndPlasmaPotentialsKernel->setArg(1, selfCoeff);
-                    addSelfAndPlasmaPotentialsKernel->setArg(3, plasmaFactor);
+                    addSelfAndPlasmaPotentialsKernel->setArg(2, selfCoeff);
+                    addSelfAndPlasmaPotentialsKernel->setArg(4, plasmaFactor);
                 }
                 else {
-                    addSelfAndPlasmaPotentialsKernel->setArg(1, (float) selfCoeff);
-                    addSelfAndPlasmaPotentialsKernel->setArg(3, (float) plasmaFactor);
+                    addSelfAndPlasmaPotentialsKernel->setArg(2, (float) selfCoeff);
+                    addSelfAndPlasmaPotentialsKernel->setArg(4, (float) plasmaFactor);
                 }
-                addSelfAndPlasmaPotentialsKernel->execute(cc.getNumAtoms());
+                addSelfAndPlasmaPotentialsKernel->execute((int) titratableOrigAtoms.size());
             }
         });
 
@@ -968,6 +1051,8 @@ void CommonCalcNonbondedForceKernel::ensureKernelsInitialized() {
         scatterTitratableChargesKernel->addArg(baseParticleParams);
         scatterTitratableChargesKernel->addArg(cc.getPosq());
         scatterTitratableChargesKernel->addArg(charges);
+        scatterTitratableChargesKernel->addArg();
+        scatterTitratableChargesKernel->addArg(totalChargeBuffer);
         if (!scaled14Entries.empty()) {
             updateScaled14ExceptionsKernel->addArg((int) scaled14Entries.size());
             updateScaled14ExceptionsKernel->addArg(scaled14Atoms);
@@ -983,16 +1068,38 @@ void CommonCalcNonbondedForceKernel::ensureKernelsInitialized() {
             addScaled14PotentialsKernel->addArg(cc.getPosq());
             addScaled14PotentialsKernel->addArg(charges);
             addScaled14PotentialsKernel->addArg(cc.getElectrostaticPotential());
+            addScaled14PotentialsKernel->addArg(cc.getIsTitratableAtom());
             for (int i = 0; i < 5; i++)
                 addScaled14PotentialsKernel->addArg();
         }
-        addSelfAndPlasmaPotentialsKernel->addArg(cc.getNumAtoms());
+        if (!titratableExclusionEntries.empty()) {
+            updateTitratableExclusionsKernel->addArg((int) titratableExclusionEntries.size());
+            updateTitratableExclusionsKernel->addArg(titratableExclusionsDev);
+            updateTitratableExclusionsKernel->addArg(cc.getPosq());
+            updateTitratableExclusionsKernel->addArg(charges);
+            updateTitratableExclusionsKernel->addArg(exclusionParams);
+        }
+        addSelfAndPlasmaPotentialsKernel->addArg((int) titratableOrigAtoms.size());
+        addSelfAndPlasmaPotentialsKernel->addArg(titratableAtomsNb);
         addSelfAndPlasmaPotentialsKernel->addArg();
         addSelfAndPlasmaPotentialsKernel->addArg(totalChargeBuffer);
         addSelfAndPlasmaPotentialsKernel->addArg();
         addSelfAndPlasmaPotentialsKernel->addArg(cc.getPosq());
         addSelfAndPlasmaPotentialsKernel->addArg(charges);
         addSelfAndPlasmaPotentialsKernel->addArg(cc.getElectrostaticPotential());
+        if (addConstantPHEwaldEnergyKernel != nullptr) {
+            addConstantPHEwaldEnergyKernel->addArg((int) titratableOrigAtoms.size());
+            addConstantPHEwaldEnergyKernel->addArg(titratableAtomsNb);
+            addConstantPHEwaldEnergyKernel->addArg(cc.getPosq());
+            addConstantPHEwaldEnergyKernel->addArg(charges);
+            addConstantPHEwaldEnergyKernel->addArg(totalChargeBuffer);
+            addConstantPHEwaldEnergyKernel->addArg(cc.getEnergyBuffer());
+            if (cc.getUseDoublePrecision())
+                addConstantPHEwaldEnergyKernel->addArg(alpha);
+            else
+                addConstantPHEwaldEnergyKernel->addArg((float) alpha);
+            addConstantPHEwaldEnergyKernel->addArg();
+        }
     }
     if (cosSinSums.isInitialized()) {
         ewaldSumsKernel->addArg(cc.getEnergyBuffer());
@@ -1003,8 +1110,10 @@ void CommonCalcNonbondedForceKernel::ensureKernelsInitialized() {
         ewaldForcesKernel->addArg(cc.getPosq());
         ewaldForcesKernel->addArg(cosSinSums);
         ewaldForcesKernel->addArg();
-        if (hasConstantPH)
+        if (hasConstantPH) {
             ewaldForcesKernel->addArg(cc.getElectrostaticPotential());
+            ewaldForcesKernel->addArg(cc.getIsTitratableAtom());
+        }
     }
     if (pmeGrid1.isInitialized()) {
         // Create kernels for Coulomb PME.
@@ -1134,7 +1243,6 @@ double CommonCalcNonbondedForceKernel::execute(ContextImpl& context, bool includ
         return 0.0;
     if (hasConstantPH) {
         if (!cc.getNonbondedComputedThisStep()) {
-            cc.clearBuffer(cc.getElectrostaticPotential());
             cc.setNonbondedComputedThisStep(true);
             nonbondedDirectComputedThisStep = false;
             nonbondedReciprocalComputedThisStep = false;
@@ -1155,13 +1263,13 @@ double CommonCalcNonbondedForceKernel::execute(ContextImpl& context, bool includ
         }
     }
     double energy = 0.0;
-    if (includeReciprocal && (pmeGrid1.isInitialized() || cosSinSums.isInitialized())) {
+    if (!hasConstantPH && includeReciprocal && (pmeGrid1.isInitialized() || cosSinSums.isInitialized())) {
         Vec3 a, b, c;
         cc.getPeriodicBoxVectors(a, b, c);
         double volume = a[0]*b[1]*c[2];
         energy = (double) ewaldSelfEnergy - totalCharge*totalCharge/(8*EPSILON0*volume*alpha*alpha);
     }
-    if (recomputeParams || hasOffsets || hasConstantPH) {
+    if (recomputeParams || hasOffsets) {
         computeParamsKernel->setArg(1, (int) (includeEnergy && includeReciprocal));
         computeParamsKernel->execute(cc.getNumAtoms());
         if (exclusionParams.isInitialized())
@@ -1189,6 +1297,17 @@ double CommonCalcNonbondedForceKernel::execute(ContextImpl& context, bool includ
             }
         }
         recomputeParams = false;
+    }
+    else if (hasConstantPH && includeEnergy && includeReciprocal && (pmeGrid1.isInitialized() || cosSinSums.isInitialized())) {
+        Vec3 a, b, c;
+        cc.getPeriodicBoxVectors(a, b, c);
+        double volume = a[0]*b[1]*c[2];
+        energy = fixedEwaldSelfEnergy;
+        if (cc.getUseDoublePrecision())
+            addConstantPHEwaldEnergyKernel->setArg(7, volume);
+        else
+            addConstantPHEwaldEnergyKernel->setArg(7, (float) volume);
+        addConstantPHEwaldEnergyKernel->execute(ComputeContext::ThreadBlockSize, ComputeContext::ThreadBlockSize);
     }
 
     // Do reciprocal space calculations.
@@ -1522,7 +1641,40 @@ void CommonCalcNonbondedForceKernel::copyParametersToContext(ContextImpl& contex
                                firstException <= lastException || force.getNumExceptionParameterOffsets() > 0);
     else
         cc.invalidateMolecules(info, firstParticle, lastParticle, firstException, lastException);
+    if (hasConstantPH) {
+        recomputeFixedConstantPHSums();
+        uploadTotalChargeBuffer();
+    }
     recomputeParams = true;
+}
+
+void CommonCalcNonbondedForceKernel::recomputeFixedConstantPHSums() {
+    const int numAtoms = cc.getNumAtoms();
+    const vector<int>& order = cc.getAtomIndex();
+    const double selfScale = ONE_4PI_EPS0*alpha/sqrt(M_PI);
+    fixedTotalCharge = 0.0;
+    fixedEwaldSelfEnergy = 0.0;
+    for (int devIdx = 0; devIdx < numAtoms; devIdx++) {
+        int origIdx = order[devIdx];
+        const mm_float4& p = baseParticleParamVec[devIdx];
+        if (origIdx < (int) isTitratableOrig.size() && !isTitratableOrig[origIdx]) {
+            fixedTotalCharge += p.x;
+            fixedEwaldSelfEnergy -= p.x*p.x*selfScale;
+        }
+        if (doLJPME)
+            fixedEwaldSelfEnergy += p.z*pow(p.y*dispersionAlpha, 6)/3.0;
+    }
+}
+
+void CommonCalcNonbondedForceKernel::uploadTotalChargeBuffer() {
+    if (cc.getUseDoublePrecision()) {
+        vector<double> tc(1, (double) totalCharge);
+        totalChargeBuffer.upload(tc);
+    }
+    else {
+        vector<float> tc(1, (float) totalCharge);
+        totalChargeBuffer.upload(tc);
+    }
 }
 
 void CommonCalcNonbondedForceKernel::getPMEParameters(double& alpha, int& nx, int& ny, int& nz) const {

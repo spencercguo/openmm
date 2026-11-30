@@ -52,7 +52,7 @@ KERNEL void calculateEwaldCosSinSums(GLOBAL mixed* RESTRICT energyBuffer, GLOBAL
 
 KERNEL void calculateEwaldForces(GLOBAL mm_long* RESTRICT forceBuffers, GLOBAL const real4* RESTRICT posq, GLOBAL const real2* RESTRICT cosSinSum, real4 periodicBoxSize
 #ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-        , GLOBAL mm_ulong* RESTRICT phiBuffer
+        , GLOBAL mm_ulong* RESTRICT phiBuffer, GLOBAL const int* RESTRICT isTitratable
 #endif
         ) {
     unsigned int atom = GLOBAL_ID;
@@ -61,6 +61,7 @@ KERNEL void calculateEwaldForces(GLOBAL mm_long* RESTRICT forceBuffers, GLOBAL c
     while (atom < NUM_ATOMS) {
         real3 force = make_real3(0);
 #ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+        const int atomIsTitratable = isTitratable[atom];
         real phi = 0;
 #endif
         real4 apos = posq[atom];
@@ -89,7 +90,8 @@ KERNEL void calculateEwaldForces(GLOBAL mm_long* RESTRICT forceBuffers, GLOBAL c
                     force.y += dEdR*ky;
                     force.z += dEdR*kz;
 #ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-                    phi += 2*reciprocalCoefficient*ak*(sum.x*structureFactor.x + sum.y*structureFactor.y);
+                    if (atomIsTitratable != 0)
+                        phi += 2*reciprocalCoefficient*ak*(sum.x*structureFactor.x + sum.y*structureFactor.y);
 #endif
                     lowrz = 1 - KMAX_Z;
                 }
@@ -103,7 +105,7 @@ KERNEL void calculateEwaldForces(GLOBAL mm_long* RESTRICT forceBuffers, GLOBAL c
         forceBuffers[atom+PADDED_NUM_ATOMS] += realToFixedPoint(force.y);
         forceBuffers[atom+2*PADDED_NUM_ATOMS] += realToFixedPoint(force.z);
 #ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-        if (phi != 0)
+        if (atomIsTitratable != 0 && phi != 0)
             ATOMIC_ADD(&phiBuffer[atom], (mm_ulong) realToFixedPoint(phi));
 #endif
         atom += GLOBAL_SIZE;

@@ -138,6 +138,10 @@ extern "C" __global__ void computeNonbonded(
         real phi1 = 0.0f;
 #endif
         unsigned int atom1 = x*TILE_SIZE + tgx;
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+        const int isTit1 = isTitratable[atom1];
+        int isTit2 = 0;
+#endif
         real4 posq1 = posq[atom1];
         LOAD_ATOM1_PARAMETERS
 #ifdef USE_EXCLUSIONS
@@ -146,6 +150,9 @@ extern "C" __global__ void computeNonbonded(
         const bool hasExclusions = true;
         if (x == y) {
             // This tile is on the diagonal.
+#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+            const bool tileHasTitratable = (isTit1 != 0);
+#endif
             real4 shflPosq = posq1;
 
             // we do not need to fetch parameters from global since this is a symmetric tile
@@ -181,7 +188,8 @@ extern "C" __global__ void computeNonbonded(
                 COMPUTE_INTERACTION
                 energy += 0.5f*tempEnergy;
 #ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-                phi1 += dPhi1;
+                if (tileHasTitratable)
+                    phi1 += dPhi1;
 #endif
 #ifdef INCLUDE_FORCES
 #ifdef USE_SYMMETRIC
@@ -208,6 +216,9 @@ extern "C" __global__ void computeNonbonded(
             shflForce.y = 0.0f;
             shflForce.z = 0.0f;
 #ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+            isTit2 = isTitratable[j];
+            unsigned int tileTitFlags = BALLOT(isTit1 != 0 || isTit2 != 0);
+            const bool tileHasTitratable = (tileTitFlags != 0);
             real shflPhi = 0.0f;
 #endif
             DECLARE_LOCAL_PARAMETERS
@@ -246,8 +257,10 @@ extern "C" __global__ void computeNonbonded(
                 COMPUTE_INTERACTION
                 energy += tempEnergy;
 #ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-                phi1 += dPhi1;
-                shflPhi += dPhi2;
+                if (tileHasTitratable) {
+                    phi1 += dPhi1;
+                    shflPhi += dPhi2;
+                }
 #endif
 #ifdef INCLUDE_FORCES
 #ifdef USE_SYMMETRIC
@@ -283,7 +296,7 @@ extern "C" __global__ void computeNonbonded(
             atomicAdd(&forceBuffers[offset+2*PADDED_NUM_ATOMS], static_cast<unsigned long long>(realToFixedPoint(shflForce.z)));
 #endif
 #ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-            if (shflPhi != 0)
+            if (isTit2 != 0 && shflPhi != 0)
                 atomicAdd(&phiBuffer[offset], static_cast<unsigned long long>(realToFixedPoint(shflPhi)));
 #endif
         }
@@ -295,7 +308,7 @@ extern "C" __global__ void computeNonbonded(
         atomicAdd(&forceBuffers[offset+2*PADDED_NUM_ATOMS], static_cast<unsigned long long>(realToFixedPoint(force.z)));
 #endif
 #ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-        if (phi1 != 0)
+        if (isTit1 != 0 && phi1 != 0)
             atomicAdd(&phiBuffer[x*TILE_SIZE + tgx], static_cast<unsigned long long>(realToFixedPoint(phi1)));
 #endif
     }
@@ -380,6 +393,10 @@ extern "C" __global__ void computeNonbonded(
             shflForce.y = 0.0f;
             shflForce.z = 0.0f;
 #ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+            const int isTit1 = isTitratable[atom1];
+            const int isTit2 = (j < PADDED_NUM_ATOMS ? isTitratable[j] : 0);
+            unsigned int tileTitFlags = BALLOT(isTit1 != 0 || isTit2 != 0);
+            const bool tileHasTitratable = (tileTitFlags != 0);
             real shflPhi = 0.0f;
 #endif
             if (j < PADDED_NUM_ATOMS) {
@@ -426,8 +443,10 @@ extern "C" __global__ void computeNonbonded(
                     COMPUTE_INTERACTION
                     energy += tempEnergy;
 #ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-                    phi1 += dPhi1;
-                    shflPhi += dPhi2;
+                    if (tileHasTitratable) {
+                        phi1 += dPhi1;
+                        shflPhi += dPhi2;
+                    }
 #endif
 #ifdef INCLUDE_FORCES
 #ifdef USE_SYMMETRIC
@@ -486,8 +505,10 @@ extern "C" __global__ void computeNonbonded(
                     COMPUTE_INTERACTION
                     energy += tempEnergy;
 #ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-                    phi1 += dPhi1;
-                    shflPhi += dPhi2;
+                    if (tileHasTitratable) {
+                        phi1 += dPhi1;
+                        shflPhi += dPhi2;
+                    }
 #endif
 #ifdef INCLUDE_FORCES
 #ifdef USE_SYMMETRIC
@@ -529,14 +550,14 @@ extern "C" __global__ void computeNonbonded(
             }
 #endif
 #ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-            if (phi1 != 0)
+            if (isTit1 != 0 && phi1 != 0)
                 atomicAdd(&phiBuffer[atom1], static_cast<unsigned long long>(realToFixedPoint(phi1)));
 #ifdef USE_NEIGHBOR_LIST
             unsigned int phiAtom2 = atomIndices[threadIdx.x];
 #else
             unsigned int phiAtom2 = y*TILE_SIZE + tgx;
 #endif
-            if (phiAtom2 < PADDED_NUM_ATOMS && shflPhi != 0)
+            if (isTit2 != 0 && phiAtom2 < PADDED_NUM_ATOMS && shflPhi != 0)
                 atomicAdd(&phiBuffer[phiAtom2], static_cast<unsigned long long>(realToFixedPoint(shflPhi)));
 #endif
         }
@@ -571,6 +592,9 @@ extern "C" __global__ void computeNonbonded(
         real3 dEdR2 = make_real3(0);
 #endif
 #ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
+        const int isTit1 = isTitratable[atom1];
+        const int isTit2 = isTitratable[atom2];
+        const bool tileHasTitratable = (isTit1 != 0 || isTit2 != 0);
         real dPhi1 = 0.0f;
         real dPhi2 = 0.0f;
 #endif
@@ -589,8 +613,10 @@ extern "C" __global__ void computeNonbonded(
         saveSingleForce(atom2, -dEdR2, forceBuffers);
 #endif
 #ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-        saveSinglePhi(atom1, dPhi1, phiBuffer);
-        saveSinglePhi(atom2, dPhi2, phiBuffer);
+        if (isTit1 != 0)
+            saveSinglePhi(atom1, dPhi1, phiBuffer);
+        if (isTit2 != 0)
+            saveSinglePhi(atom2, dPhi2, phiBuffer);
 #endif
     }
 #endif
