@@ -261,9 +261,6 @@ void CommonCalcConstantPHForceKernel::initialize(const System& system, const Con
     ensureDfArraySize(cc, dvdlPHDev, numCoords, "cphDvdlPH", unused);
     ensureDfArraySize(cc, dvdlDwpDev, numCoords, "cphDvdlDwp", unused);
     ensureDfArraySize(cc, dvdlTotalDev, numCoords, "cphDvdlTotal", unused);
-    ensureDfArraySize(cc, energyMMDev, numCoords, "cphEnergyMM", unused);
-    ensureDfArraySize(cc, energyPHDev, numCoords, "cphEnergyPH", unused);
-    ensureDfArraySize(cc, energyDwpDev, numCoords, "cphEnergyDwp", unused);
     ensureDfArraySize(cc, lambdaEnergiesOutDev, 4, "cphLambdaEnergiesOut", unused);
     ensureArraySize<int>(cc, boundsErrorDev, 1, "cphBoundsError", unused);
     ensureDfArraySize(cc, diffDev, numConstraints, "cphConstraintDiff", unused);
@@ -277,9 +274,6 @@ void CommonCalcConstantPHForceKernel::initialize(const System& system, const Con
     cc.clearBuffer(dvdlPHDev);
     cc.clearBuffer(dvdlDwpDev);
     cc.clearBuffer(dvdlTotalDev);
-    cc.clearBuffer(energyMMDev);
-    cc.clearBuffer(energyPHDev);
-    cc.clearBuffer(energyDwpDev);
     cc.clearBuffer(lambdaEnergiesOutDev);
     cc.clearBuffer(boundsErrorDev);
 
@@ -289,16 +283,8 @@ void CommonCalcConstantPHForceKernel::initialize(const System& system, const Con
     map<string, string> defines;
     defines["WORK_GROUP_SIZE"] = cc.intToString(workGroupSize);
     ComputeProgram program = cc.compileProgram(CommonKernelSources::constantPH, defines);
-    reducePhiKernel = program->createKernel("reducePhiToDvdlElec");
-    evalLambdaKernel = program->createKernel("evaluateLambdaForcesAndEnergies");
-    reduceEnergyKernel = program->createKernel("reduceLambdaEnergies");
-    leapfrogKernel = program->createKernel("stepLambdaLeapfrog");
-    bussiKernel = program->createKernel("stepLambdaBussiThermostat");
-    constraintDiffKernel = program->createKernel("computeConstraintDiff");
-    constraintMuKernel = program->createKernel("computeConstraintMu");
-    constraintApplyKernel = program->createKernel("applyConstraintCorrection");
-    checkBoundsKernel = program->createKernel("checkLambdaBoundsKernel");
-    computeChargesKernel = program->createKernel("computeTitratableCharges");
+    finalizePostPmeKernel = program->createKernel("finalizeConstantPHPostPme");
+    postStepKernel = program->createKernel("integrateAndConstrainLambda");
 
     // Push initial charges to NonbondedForce (or stash pending charges if NonbondedForce initializes later).
     currentCharges.assign(numParticles, 0.0);
@@ -594,33 +580,35 @@ void CommonCalcConstantPHForceKernel::rebuildParameterBuffers(bool allocateBuffe
         hasInitializedKernels = false;
         // Recreate argument bindings via setArg instead of addArg:
         // Note: OpenMM ComputeKernel does not reset addArg count, so we update array args directly via setArg!
-        evalLambdaKernel->setArg(9, coordRefPkaDev);
-        evalLambdaKernel->setArg(10, dwpParamsDev);
-        evalLambdaKernel->setArg(11, poly1DOffsetDev);
-        evalLambdaKernel->setArg(12, poly1DCountDev);
-        evalLambdaKernel->setArg(13, poly1DCoeffsDev);
-        evalLambdaKernel->setArg(14, multiDvdlTermOffsetDev);
-        evalLambdaKernel->setArg(15, multiDvdlTermCountDev);
-        evalLambdaKernel->setArg(16, multiDvdlTermCoeffsDev);
-        evalLambdaKernel->setArg(17, multiDvdlTermVarStartDev);
-        evalLambdaKernel->setArg(18, multiDvdlTermVarEndDev);
-        evalLambdaKernel->setArg(19, multiEnergyTermOffsetDev);
-        evalLambdaKernel->setArg(20, multiEnergyTermCountDev);
-        evalLambdaKernel->setArg(21, multiEnergyTermCoordKDev);
-        evalLambdaKernel->setArg(22, multiEnergyTermCoeffDiffDev);
-        evalLambdaKernel->setArg(23, multiEnergyTermInvDegPlus1Dev);
-        evalLambdaKernel->setArg(24, multiEnergyTermVarStartDev);
-        evalLambdaKernel->setArg(25, multiEnergyTermVarEndDev);
-        evalLambdaKernel->setArg(26, multiPolyVarCoordDev);
-        evalLambdaKernel->setArg(27, multiPolyVarExpDev);
+        finalizePostPmeKernel->setArg(8, coordAtomOffsetDev);
+        finalizePostPmeKernel->setArg(9, coordTermAtomsDev);
+        finalizePostPmeKernel->setArg(10, coordTermChargeDiffDev);
+        finalizePostPmeKernel->setArg(13, coordMetaDev);
+        finalizePostPmeKernel->setArg(14, coordBufferMultDev);
+        finalizePostPmeKernel->setArg(15, coordRefPkaDev);
+        finalizePostPmeKernel->setArg(16, dwpParamsDev);
+        finalizePostPmeKernel->setArg(17, poly1DOffsetDev);
+        finalizePostPmeKernel->setArg(18, poly1DCountDev);
+        finalizePostPmeKernel->setArg(19, poly1DCoeffsDev);
+        finalizePostPmeKernel->setArg(20, multiDvdlTermOffsetDev);
+        finalizePostPmeKernel->setArg(21, multiDvdlTermCountDev);
+        finalizePostPmeKernel->setArg(22, multiDvdlTermCoeffsDev);
+        finalizePostPmeKernel->setArg(23, multiDvdlTermVarStartDev);
+        finalizePostPmeKernel->setArg(24, multiDvdlTermVarEndDev);
+        finalizePostPmeKernel->setArg(25, multiEnergyTermOffsetDev);
+        finalizePostPmeKernel->setArg(26, multiEnergyTermCountDev);
+        finalizePostPmeKernel->setArg(27, multiEnergyTermCoordKDev);
+        finalizePostPmeKernel->setArg(28, multiEnergyTermCoeffDiffDev);
+        finalizePostPmeKernel->setArg(29, multiEnergyTermInvDegPlus1Dev);
+        finalizePostPmeKernel->setArg(30, multiEnergyTermVarStartDev);
+        finalizePostPmeKernel->setArg(31, multiEnergyTermVarEndDev);
+        finalizePostPmeKernel->setArg(32, multiPolyVarCoordDev);
+        finalizePostPmeKernel->setArg(33, multiPolyVarExpDev);
 
-        reducePhiKernel->setArg(2, coordAtomOffsetDev);
-        reducePhiKernel->setArg(3, coordTermAtomsDev);
-        reducePhiKernel->setArg(4, coordTermChargeDiffDev);
-
-        computeChargesKernel->setArg(1, titratableSiteMetaDev);
-        computeChargesKernel->setArg(2, titratableState0ChargeDev);
-        computeChargesKernel->setArg(3, titratableStateBChargesDev);
+        postStepKernel->setArg(13, coordBufferMultDev);
+        postStepKernel->setArg(28, titratableSiteMetaDev);
+        postStepKernel->setArg(29, titratableState0ChargeDev);
+        postStepKernel->setArg(30, titratableStateBChargesDev);
         hasInitializedKernels = true;
     }
 }
@@ -630,113 +618,79 @@ void CommonCalcConstantPHForceKernel::ensureKernelArgsBound() {
         return;
     hasInitializedKernels = true;
 
-    reducePhiKernel->addArg(numCoords);
-    reducePhiKernel->addArg(cc.getElectrostaticPotential());
-    reducePhiKernel->addArg(coordAtomOffsetDev);
-    reducePhiKernel->addArg(coordTermAtomsDev);
-    reducePhiKernel->addArg(coordTermChargeDiffDev);
-    reducePhiKernel->addArg(dvdlElecDev);
+    finalizePostPmeKernel->addArg(numCoords);
+    finalizePostPmeKernel->addArg();
+    finalizePostPmeKernel->addArg();
+    finalizePostPmeKernel->addArg();
+    finalizePostPmeKernel->addArg();
+    finalizePostPmeKernel->addArg();
+    finalizePostPmeKernel->addArg();
+    finalizePostPmeKernel->addArg(cc.getElectrostaticPotential());
+    finalizePostPmeKernel->addArg(coordAtomOffsetDev);
+    finalizePostPmeKernel->addArg(coordTermAtomsDev);
+    finalizePostPmeKernel->addArg(coordTermChargeDiffDev);
+    finalizePostPmeKernel->addArg(lambdasDev);
+    finalizePostPmeKernel->addArg(dvdlElecDev);
+    finalizePostPmeKernel->addArg(coordMetaDev);
+    finalizePostPmeKernel->addArg(coordBufferMultDev);
+    finalizePostPmeKernel->addArg(coordRefPkaDev);
+    finalizePostPmeKernel->addArg(dwpParamsDev);
+    finalizePostPmeKernel->addArg(poly1DOffsetDev);
+    finalizePostPmeKernel->addArg(poly1DCountDev);
+    finalizePostPmeKernel->addArg(poly1DCoeffsDev);
+    finalizePostPmeKernel->addArg(multiDvdlTermOffsetDev);
+    finalizePostPmeKernel->addArg(multiDvdlTermCountDev);
+    finalizePostPmeKernel->addArg(multiDvdlTermCoeffsDev);
+    finalizePostPmeKernel->addArg(multiDvdlTermVarStartDev);
+    finalizePostPmeKernel->addArg(multiDvdlTermVarEndDev);
+    finalizePostPmeKernel->addArg(multiEnergyTermOffsetDev);
+    finalizePostPmeKernel->addArg(multiEnergyTermCountDev);
+    finalizePostPmeKernel->addArg(multiEnergyTermCoordKDev);
+    finalizePostPmeKernel->addArg(multiEnergyTermCoeffDiffDev);
+    finalizePostPmeKernel->addArg(multiEnergyTermInvDegPlus1Dev);
+    finalizePostPmeKernel->addArg(multiEnergyTermVarStartDev);
+    finalizePostPmeKernel->addArg(multiEnergyTermVarEndDev);
+    finalizePostPmeKernel->addArg(multiPolyVarCoordDev);
+    finalizePostPmeKernel->addArg(multiPolyVarExpDev);
+    finalizePostPmeKernel->addArg(dvdlMMDev);
+    finalizePostPmeKernel->addArg(dvdlPHDev);
+    finalizePostPmeKernel->addArg(dvdlDwpDev);
+    finalizePostPmeKernel->addArg(dvdlTotalDev);
+    finalizePostPmeKernel->addArg(lambdaEnergiesOutDev);
+    finalizePostPmeKernel->addArg(cc.getEnergyBuffer());
 
-    evalLambdaKernel->addArg(numCoords);
-    evalLambdaKernel->addArg();
-    evalLambdaKernel->addArg();
-    evalLambdaKernel->addArg();
-    evalLambdaKernel->addArg();
-    evalLambdaKernel->addArg(lambdasDev);
-    evalLambdaKernel->addArg(dvdlElecDev);
-    evalLambdaKernel->addArg(coordMetaDev);
-    evalLambdaKernel->addArg(coordBufferMultDev);
-    evalLambdaKernel->addArg(coordRefPkaDev);
-    evalLambdaKernel->addArg(dwpParamsDev);
-    evalLambdaKernel->addArg(poly1DOffsetDev);
-    evalLambdaKernel->addArg(poly1DCountDev);
-    evalLambdaKernel->addArg(poly1DCoeffsDev);
-    evalLambdaKernel->addArg(multiDvdlTermOffsetDev);
-    evalLambdaKernel->addArg(multiDvdlTermCountDev);
-    evalLambdaKernel->addArg(multiDvdlTermCoeffsDev);
-    evalLambdaKernel->addArg(multiDvdlTermVarStartDev);
-    evalLambdaKernel->addArg(multiDvdlTermVarEndDev);
-    evalLambdaKernel->addArg(multiEnergyTermOffsetDev);
-    evalLambdaKernel->addArg(multiEnergyTermCountDev);
-    evalLambdaKernel->addArg(multiEnergyTermCoordKDev);
-    evalLambdaKernel->addArg(multiEnergyTermCoeffDiffDev);
-    evalLambdaKernel->addArg(multiEnergyTermInvDegPlus1Dev);
-    evalLambdaKernel->addArg(multiEnergyTermVarStartDev);
-    evalLambdaKernel->addArg(multiEnergyTermVarEndDev);
-    evalLambdaKernel->addArg(multiPolyVarCoordDev);
-    evalLambdaKernel->addArg(multiPolyVarExpDev);
-    evalLambdaKernel->addArg(dvdlMMDev);
-    evalLambdaKernel->addArg(dvdlPHDev);
-    evalLambdaKernel->addArg(dvdlDwpDev);
-    evalLambdaKernel->addArg(dvdlTotalDev);
-    evalLambdaKernel->addArg(energyMMDev);
-    evalLambdaKernel->addArg(energyPHDev);
-    evalLambdaKernel->addArg(energyDwpDev);
-
-    reduceEnergyKernel->addArg(numCoords);
-    reduceEnergyKernel->addArg();
-    reduceEnergyKernel->addArg(energyMMDev);
-    reduceEnergyKernel->addArg(energyPHDev);
-    reduceEnergyKernel->addArg(energyDwpDev);
-    reduceEnergyKernel->addArg(lambdaEnergiesOutDev);
-    reduceEnergyKernel->addArg(cc.getEnergyBuffer());
-
-    leapfrogKernel->addArg(numCoords);
-    leapfrogKernel->addArg();
-    leapfrogKernel->addArg();
-    leapfrogKernel->addArg(coordBufferMultDev);
-    leapfrogKernel->addArg(dvdlElecDev);
-    leapfrogKernel->addArg(dvdlMMDev);
-    leapfrogKernel->addArg(dvdlPHDev);
-    leapfrogKernel->addArg(dvdlDwpDev);
-    leapfrogKernel->addArg(dvdlTotalDev);
-    leapfrogKernel->addArg(lambdasDev);
-    leapfrogKernel->addArg(oldLambdasDev);
-    leapfrogKernel->addArg(velocitiesDev);
-
-    bussiKernel->addArg(numCoords);
-    bussiKernel->addArg();
-    bussiKernel->addArg();
-    bussiKernel->addArg();
-    bussiKernel->addArg();
-    bussiKernel->addArg();
-    bussiKernel->addArg();
-    bussiKernel->addArg();
-    bussiKernel->addArg(lambdasDev);
-    bussiKernel->addArg(oldLambdasDev);
-    bussiKernel->addArg(velocitiesDev);
-
-    constraintDiffKernel->addArg(numConstraints);
-    constraintDiffKernel->addArg(numCoords);
-    constraintDiffKernel->addArg(CDev);
-    constraintDiffKernel->addArg(C0Dev);
-    constraintDiffKernel->addArg(lambdasDev);
-    constraintDiffKernel->addArg(diffDev);
-
-    constraintMuKernel->addArg(numConstraints);
-    constraintMuKernel->addArg(AinvDev);
-    constraintMuKernel->addArg(diffDev);
-    constraintMuKernel->addArg(muDev);
-
-    constraintApplyKernel->addArg(numCoords);
-    constraintApplyKernel->addArg(numConstraints);
-    constraintApplyKernel->addArg();
-    constraintApplyKernel->addArg(CDev);
-    constraintApplyKernel->addArg(muDev);
-    constraintApplyKernel->addArg(oldLambdasDev);
-    constraintApplyKernel->addArg(lambdasDev);
-    constraintApplyKernel->addArg(velocitiesDev);
-
-    checkBoundsKernel->addArg(numCoords);
-    checkBoundsKernel->addArg(lambdasDev);
-    checkBoundsKernel->addArg(boundsErrorDev);
-
-    computeChargesKernel->addArg(numTitratable);
-    computeChargesKernel->addArg(titratableSiteMetaDev);
-    computeChargesKernel->addArg(titratableState0ChargeDev);
-    computeChargesKernel->addArg(titratableStateBChargesDev);
-    computeChargesKernel->addArg(lambdasDev);
-    computeChargesKernel->addArg(titratableChargesDev);
+    postStepKernel->addArg(numCoords);
+    postStepKernel->addArg(numConstraints);
+    postStepKernel->addArg(numTitratable);
+    postStepKernel->addArg();
+    postStepKernel->addArg();
+    postStepKernel->addArg();
+    postStepKernel->addArg();
+    postStepKernel->addArg();
+    postStepKernel->addArg();
+    postStepKernel->addArg();
+    postStepKernel->addArg();
+    postStepKernel->addArg();
+    postStepKernel->addArg();
+    postStepKernel->addArg(coordBufferMultDev);
+    postStepKernel->addArg(dvdlElecDev);
+    postStepKernel->addArg(dvdlMMDev);
+    postStepKernel->addArg(dvdlPHDev);
+    postStepKernel->addArg(dvdlDwpDev);
+    postStepKernel->addArg(dvdlTotalDev);
+    postStepKernel->addArg(CDev);
+    postStepKernel->addArg(C0Dev);
+    postStepKernel->addArg(AinvDev);
+    postStepKernel->addArg(diffDev);
+    postStepKernel->addArg(muDev);
+    postStepKernel->addArg(lambdasDev);
+    postStepKernel->addArg(oldLambdasDev);
+    postStepKernel->addArg(velocitiesDev);
+    postStepKernel->addArg(boundsErrorDev);
+    postStepKernel->addArg(titratableSiteMetaDev);
+    postStepKernel->addArg(titratableState0ChargeDev);
+    postStepKernel->addArg(titratableStateBChargesDev);
+    postStepKernel->addArg(titratableChargesDev);
 }
 
 double CommonCalcConstantPHForceKernel::execute(ContextImpl& context, bool includeForces, bool includeEnergy) {
@@ -751,19 +705,16 @@ void CommonCalcConstantPHForceKernel::finalizePostPme() {
         return;
     ContextSelector selector(cc);
     ensureKernelArgsBound();
-    if (cc.getNonbondedComputedThisStep())
-        reducePhiKernel->execute(numCoords);
-
     const double kBTln10 = CPH_BOLTZ * temperature * std::log(10.0);
-    evalLambdaKernel->setArg(1, state.useMultiStateConstraints ? 1 : 0);
-    evalLambdaKernel->setArg(2, calibrationMode ? 1 : 0);
-    setDfArg(evalLambdaKernel, 3, pH);
-    setDfArg(evalLambdaKernel, 4, kBTln10);
-    evalLambdaKernel->execute(numCoords);
-
+    const int nonbondedComputed = cc.getNonbondedComputedThisStep() ? 1 : 0;
     const int addToEnergyBuffer = (cc.getConstantPHIncludeEnergy() && !calibrationMode) ? 1 : 0;
-    reduceEnergyKernel->setArg(1, addToEnergyBuffer);
-    reduceEnergyKernel->execute(workGroupSize, workGroupSize);
+    finalizePostPmeKernel->setArg(1, nonbondedComputed);
+    finalizePostPmeKernel->setArg(2, state.useMultiStateConstraints ? 1 : 0);
+    finalizePostPmeKernel->setArg(3, calibrationMode ? 1 : 0);
+    finalizePostPmeKernel->setArg(4, addToEnergyBuffer);
+    setDfArg(finalizePostPmeKernel, 5, pH);
+    setDfArg(finalizePostPmeKernel, 6, kBTln10);
+    finalizePostPmeKernel->execute(workGroupSize, workGroupSize);
 }
 
 void CommonCalcConstantPHForceKernel::postStepUpdate(ContextImpl& context) {
@@ -776,53 +727,43 @@ void CommonCalcConstantPHForceKernel::postStepUpdate(ContextImpl& context) {
     ContextSelector selector(cc);
     ensureKernelArgsBound();
 
-    // 1. Leap-frog velocity & position update
-    setDfArg(leapfrogKernel, 1, dt);
-    setDfArg(leapfrogKernel, 2, lambdaMass);
-    leapfrogKernel->execute(numCoords);
-
-    // 2. Collective Bussi V-rescale thermostat
+    bool applyBussi = false;
+    double factor = 1.0;
+    double ekinRef = 0.0;
+    double invNf = 0.0;
+    double r1 = 0.0;
+    double sumR2 = 0.0;
     if (thermostatTau > 0.0) {
         const int Nf = numCoords - state.numMultiStateConstraints - state.numChargeConstraints;
         if (Nf > 0) {
-            const double factor = std::exp(-dt / thermostatTau);
-            const double ekinRef = 0.5 * Nf * CPH_BOLTZ * temperature;
+            applyBussi = true;
+            factor = std::exp(-dt / thermostatTau);
+            ekinRef = 0.5 * Nf * CPH_BOLTZ * temperature;
+            invNf = 1.0 / static_cast<double>(Nf);
             std::normal_distribution<double> normalDist(0.0, 1.0);
-            const double r1 = normalDist(state.rng);
-            double sumR2 = 0.0;
+            r1 = normalDist(state.rng);
             for (int j = 1; j < Nf; j++) {
                 const double r = normalDist(state.rng);
                 sumR2 += r * r;
             }
-            setDfArg(bussiKernel, 1, dt);
-            setDfArg(bussiKernel, 2, lambdaMass);
-            setDfArg(bussiKernel, 3, factor);
-            setDfArg(bussiKernel, 4, ekinRef);
-            setDfArg(bussiKernel, 5, 1.0 / static_cast<double>(Nf));
-            setDfArg(bussiKernel, 6, r1);
-            setDfArg(bussiKernel, 7, sumR2);
-            bussiKernel->execute(workGroupSize, workGroupSize);
         }
     }
 
-    // 3. Linear constraint projection (multisite + charge neutrality)
-    if (numConstraints > 0) {
-        constraintDiffKernel->execute(numConstraints);
-        constraintMuKernel->execute(numConstraints);
-        setDfArg(constraintApplyKernel, 2, 1.0 / dt);
-        constraintApplyKernel->execute(numCoords);
-    }
+    postStepKernel->setArg(3, applyBussi ? 1 : 0);
+    postStepKernel->setArg(4, checkLambdaBounds ? 1 : 0);
+    setDfArg(postStepKernel, 5, dt);
+    setDfArg(postStepKernel, 6, 1.0 / dt);
+    setDfArg(postStepKernel, 7, lambdaMass);
+    setDfArg(postStepKernel, 8, factor);
+    setDfArg(postStepKernel, 9, ekinRef);
+    setDfArg(postStepKernel, 10, invNf);
+    setDfArg(postStepKernel, 11, r1);
+    setDfArg(postStepKernel, 12, sumR2);
+    postStepKernel->execute(workGroupSize, workGroupSize);
 
-    // 4. Bounds check (checked on host accessors to keep MD loop zero-sync)
-    if (checkLambdaBounds)
-        checkBoundsKernel->execute(numCoords);
-
-    // 5. Compute titratable charges and scatter directly into NonbondedForce on GPU
-    if (numTitratable > 0) {
-        computeChargesKernel->execute(numTitratable);
-        if (cc.getUpdateNonbondedFromGpuTitratableChargesCallback())
-            cc.getUpdateNonbondedFromGpuTitratableChargesCallback()(titratableAtomsDev, titratableChargesDev, numTitratable);
-    }
+    // Scatter updated titratable charges directly into NonbondedForce on GPU
+    if (numTitratable > 0 && cc.getUpdateNonbondedFromGpuTitratableChargesCallback())
+        cc.getUpdateNonbondedFromGpuTitratableChargesCallback()(titratableAtomsDev, titratableChargesDev, numTitratable);
 }
 
 void CommonCalcConstantPHForceKernel::checkGpuBoundsError() {

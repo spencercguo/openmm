@@ -316,33 +316,20 @@ inline DEVICE cph_df evalMonomial(int varStart, int varEnd,
     return prod;
 }
 
-KERNEL void reducePhiToDvdlElec(
+KERNEL void finalizeConstantPHPostPme(
         int numCoords,
+        int nonbondedComputed,
+        int useMultiStateConstraints,
+        int calibrationMode,
+        int addToEnergyBuffer,
+        cph_df pH,
+        cph_df kBTln10,
         GLOBAL const mm_ulong* RESTRICT phiBuffer,
         GLOBAL const int* RESTRICT coordAtomOffset,
         GLOBAL const int* RESTRICT coordTermAtoms,
         GLOBAL const cph_df* RESTRICT coordTermChargeDiff,
-        GLOBAL cph_df* RESTRICT dvdlElec) {
-    for (int k = GLOBAL_ID; k < numCoords; k += GLOBAL_SIZE) {
-        cph_df sum = df_from_float(0.0f);
-        int start = coordAtomOffset[k];
-        int end = coordAtomOffset[k + 1];
-        for (int idx = start; idx < end; idx++) {
-            cph_df phi = df_from_fixed(phiBuffer[coordTermAtoms[idx]]);
-            sum = df_add(sum, df_mul(phi, coordTermChargeDiff[idx]));
-        }
-        dvdlElec[k] = sum;
-    }
-}
-
-KERNEL void evaluateLambdaForcesAndEnergies(
-        int numCoords,
-        int useMultiStateConstraints,
-        int calibrationMode,
-        cph_df pH,
-        cph_df kBTln10,
         GLOBAL const cph_df* RESTRICT lambdas,
-        GLOBAL const cph_df* RESTRICT dvdlElec,
+        GLOBAL cph_df* RESTRICT dvdlElec,
         GLOBAL const int4* RESTRICT coordMeta,
         GLOBAL const int* RESTRICT coordBufferMult,
         GLOBAL const cph_df* RESTRICT coordRefPka,
@@ -368,10 +355,34 @@ KERNEL void evaluateLambdaForcesAndEnergies(
         GLOBAL cph_df* RESTRICT dvdlPH,
         GLOBAL cph_df* RESTRICT dvdlDwp,
         GLOBAL cph_df* RESTRICT dvdlTotal,
-        GLOBAL cph_df* RESTRICT energyMM,
-        GLOBAL cph_df* RESTRICT energyPH,
-        GLOBAL cph_df* RESTRICT energyDwp) {
-    for (int k = GLOBAL_ID; k < numCoords; k += GLOBAL_SIZE) {
+        GLOBAL cph_df* RESTRICT lambdaEnergiesOut,
+        GLOBAL mixed* RESTRICT energyBuffer) {
+    LOCAL cph_df tempMM[WORK_GROUP_SIZE];
+    LOCAL cph_df tempPH[WORK_GROUP_SIZE];
+    LOCAL cph_df tempDwp[WORK_GROUP_SIZE];
+
+    cph_df sMM = df_from_float(0.0f);
+    cph_df sPH = df_from_float(0.0f);
+    cph_df sDwp = df_from_float(0.0f);
+    cph_df invSqrtPi = df_make(0.5641896129f, -2.931769139e-08f);
+
+    for (int k = LOCAL_ID; k < numCoords; k += LOCAL_SIZE) {
+        cph_df dElec;
+        if (nonbondedComputed != 0) {
+            cph_df sum = df_from_float(0.0f);
+            int start = coordAtomOffset[k];
+            int end = coordAtomOffset[k + 1];
+            for (int idx = start; idx < end; idx++) {
+                cph_df phi = df_from_fixed(phiBuffer[coordTermAtoms[idx]]);
+                sum = df_add(sum, df_mul(phi, coordTermChargeDiff[idx]));
+            }
+            dElec = sum;
+            dvdlElec[k] = dElec;
+        }
+        else {
+            dElec = dvdlElec[k];
+        }
+
         int4 meta = coordMeta[k];
         int K = meta.y;
         int stateIdx = meta.z;
@@ -466,7 +477,6 @@ KERNEL void evaluateLambdaForcesAndEnergies(
             cph_df wallTerm = df_mul(df_mul(f, df_from_float(0.5f)),
                                      df_add(df_erfc(df_neg(erfArgRight)), df_erfc(erfArgLeft)));
             eDwp = df_add(df_sub(df_mul(d, expMid), df_mul(kd, df_add(expRight, expLeft))), wallTerm);
-            cph_df invSqrtPi = df_make(0.5641896129f, -2.931769139e-08f);
             cph_df wallDeriv = df_mul(df_mul(df_mul(f, st),
                                              df_sub(df_exp(df_neg(df_mul(erfArgRight, erfArgRight))),
                                                     df_exp(df_neg(df_mul(erfArgLeft, erfArgLeft))))),
@@ -476,37 +486,15 @@ KERNEL void evaluateLambdaForcesAndEnergies(
                           wallDeriv);
         }
 
-        cph_df dElec = dvdlElec[k];
         dvdlMM[k] = dMM;
         dvdlPH[k] = dPH;
         dvdlDwp[k] = dDwp;
-        energyMM[k] = eMM;
-        energyPH[k] = ePH;
-        energyDwp[k] = eDwp;
         dvdlTotal[k] = (calibrationMode != 0) ? dElec : df_add(df_add(dElec, dMM), df_add(dPH, dDwp));
+        sMM = df_add(sMM, eMM);
+        sPH = df_add(sPH, ePH);
+        sDwp = df_add(sDwp, eDwp);
     }
-}
 
-KERNEL void reduceLambdaEnergies(
-        int numCoords,
-        int addToEnergyBuffer,
-        GLOBAL const cph_df* RESTRICT energyMM,
-        GLOBAL const cph_df* RESTRICT energyPH,
-        GLOBAL const cph_df* RESTRICT energyDwp,
-        GLOBAL cph_df* RESTRICT lambdaEnergiesOut,
-        GLOBAL mixed* RESTRICT energyBuffer) {
-    LOCAL cph_df tempMM[WORK_GROUP_SIZE];
-    LOCAL cph_df tempPH[WORK_GROUP_SIZE];
-    LOCAL cph_df tempDwp[WORK_GROUP_SIZE];
-
-    cph_df sMM = df_from_float(0.0f);
-    cph_df sPH = df_from_float(0.0f);
-    cph_df sDwp = df_from_float(0.0f);
-    for (int i = LOCAL_ID; i < numCoords; i += LOCAL_SIZE) {
-        sMM = df_add(sMM, energyMM[i]);
-        sPH = df_add(sPH, energyPH[i]);
-        sDwp = df_add(sDwp, energyDwp[i]);
-    }
     tempMM[LOCAL_ID] = sMM;
     tempPH[LOCAL_ID] = sPH;
     tempDwp[LOCAL_ID] = sDwp;
@@ -532,20 +520,44 @@ KERNEL void reduceLambdaEnergies(
     }
 }
 
-KERNEL void stepLambdaLeapfrog(
+KERNEL void integrateAndConstrainLambda(
         int numCoords,
+        int numConstraints,
+        int numTitratable,
+        int applyBussi,
+        int checkBounds,
         cph_df dt,
+        cph_df invDt,
         cph_df lambdaMass,
+        cph_df factor,
+        cph_df ekinRef,
+        cph_df invNf,
+        cph_df r1,
+        cph_df sumR2,
         GLOBAL const int* RESTRICT coordBufferMult,
         GLOBAL const cph_df* RESTRICT dvdlElec,
         GLOBAL const cph_df* RESTRICT dvdlMM,
         GLOBAL const cph_df* RESTRICT dvdlPH,
         GLOBAL const cph_df* RESTRICT dvdlDwp,
         GLOBAL const cph_df* RESTRICT dvdlTotal,
+        GLOBAL const cph_df* RESTRICT C,
+        GLOBAL const cph_df* RESTRICT C0,
+        GLOBAL const cph_df* RESTRICT Ainv,
+        GLOBAL cph_df* RESTRICT diff,
+        GLOBAL cph_df* RESTRICT mu,
         GLOBAL cph_df* RESTRICT lambdas,
         GLOBAL cph_df* RESTRICT oldLambdas,
-        GLOBAL cph_df* RESTRICT velocities) {
-    for (int i = GLOBAL_ID; i < numCoords; i += GLOBAL_SIZE) {
+        GLOBAL cph_df* RESTRICT velocities,
+        GLOBAL int* RESTRICT boundsError,
+        GLOBAL const int4* RESTRICT titratableSiteMeta,
+        GLOBAL const cph_df* RESTRICT titratableState0Charge,
+        GLOBAL const cph_df* RESTRICT titratableStateBCharges,
+        GLOBAL real* RESTRICT titratableCharges) {
+    LOCAL cph_df tempEkin[WORK_GROUP_SIZE];
+    LOCAL cph_df sharedAlpha;
+
+    // 1. Leap-frog velocity & position update
+    for (int i = LOCAL_ID; i < numCoords; i += LOCAL_SIZE) {
         int M = coordBufferMult[i];
         cph_df mDf = df_from_float((float) M);
         cph_df invMass = df_div(mDf, lambdaMass);
@@ -559,141 +571,105 @@ KERNEL void stepLambdaLeapfrog(
         lambdas[i] = df_add(lam, df_mul(v, dt));
         velocities[i] = v;
     }
-}
-
-KERNEL void stepLambdaBussiThermostat(
-        int numCoords,
-        cph_df dt,
-        cph_df lambdaMass,
-        cph_df factor,
-        cph_df ekinRef,
-        cph_df invNf,
-        cph_df r1,
-        cph_df sumR2,
-        GLOBAL cph_df* RESTRICT lambdas,
-        GLOBAL const cph_df* RESTRICT oldLambdas,
-        GLOBAL cph_df* RESTRICT velocities) {
-    LOCAL cph_df tempEkin[WORK_GROUP_SIZE];
-    LOCAL cph_df sharedAlpha;
-
-    cph_df halfMass = df_mul(df_from_float(0.5f), lambdaMass);
-    cph_df ekinSum = df_from_float(0.0f);
-    for (int i = LOCAL_ID; i < numCoords; i += LOCAL_SIZE) {
-        cph_df v = velocities[i];
-        ekinSum = df_add(ekinSum, df_mul(halfMass, df_mul(v, v)));
-    }
-    tempEkin[LOCAL_ID] = ekinSum;
-    for (int offset = 1; offset < WORK_GROUP_SIZE; offset *= 2) {
-        SYNC_THREADS;
-        if (LOCAL_ID % (2 * offset) == 0 && LOCAL_ID + offset < WORK_GROUP_SIZE)
-            tempEkin[LOCAL_ID] = df_add(tempEkin[LOCAL_ID], tempEkin[LOCAL_ID + offset]);
-    }
-    if (LOCAL_ID == 0) {
-        cph_df ekinTotal = tempEkin[0];
-        cph_df zero = df_from_float(0.0f);
-        cph_df alpha = df_from_float(1.0f);
-        if (df_gt(ekinTotal, zero)) {
-            cph_df oneMinusF = df_sub(df_from_float(1.0f), factor);
-            cph_df r1Sq = df_mul(r1, r1);
-            cph_df term1 = df_mul(oneMinusF, df_sub(df_mul(df_mul(ekinRef, df_add(r1Sq, sumR2)), invNf), ekinTotal));
-            cph_df crossArg = df_mul(df_mul(df_mul(ekinRef, ekinTotal), invNf), df_mul(oneMinusF, factor));
-            cph_df term2 = df_mul(df_from_float(2.0f), df_mul(r1, df_sqrt(crossArg)));
-            cph_df ekinNew = df_add(ekinTotal, df_add(term1, term2));
-            alpha = df_gt(ekinNew, zero) ? df_sqrt(df_div(ekinNew, ekinTotal)) : zero;
-        }
-        sharedAlpha = alpha;
-    }
     SYNC_THREADS;
-    cph_df alpha = sharedAlpha;
-    for (int i = LOCAL_ID; i < numCoords; i += LOCAL_SIZE) {
-        cph_df v = df_mul(velocities[i], alpha);
-        velocities[i] = v;
-        lambdas[i] = df_add(oldLambdas[i], df_mul(v, dt));
-    }
-}
 
-KERNEL void computeConstraintDiff(
-        int numConstraints,
-        int numCoords,
-        GLOBAL const cph_df* RESTRICT C,
-        GLOBAL const cph_df* RESTRICT C0,
-        GLOBAL const cph_df* RESTRICT lambdas,
-        GLOBAL cph_df* RESTRICT diff) {
-    for (int r = GLOBAL_ID; r < numConstraints; r += GLOBAL_SIZE) {
-        cph_df val = df_from_float(0.0f);
-        int base = r * numCoords;
-        for (int k = 0; k < numCoords; k++)
-            val = df_add(val, df_mul(C[base + k], lambdas[k]));
-        diff[r] = df_sub(val, C0[r]);
-    }
-}
-
-KERNEL void computeConstraintMu(
-        int numConstraints,
-        GLOBAL const cph_df* RESTRICT Ainv,
-        GLOBAL const cph_df* RESTRICT diff,
-        GLOBAL cph_df* RESTRICT mu) {
-    for (int i = GLOBAL_ID; i < numConstraints; i += GLOBAL_SIZE) {
-        cph_df sum = df_from_float(0.0f);
-        int base = i * numConstraints;
-        for (int j = 0; j < numConstraints; j++)
-            sum = df_add(sum, df_mul(Ainv[base + j], diff[j]));
-        mu[i] = sum;
-    }
-}
-
-KERNEL void applyConstraintCorrection(
-        int numCoords,
-        int numConstraints,
-        cph_df invDt,
-        GLOBAL const cph_df* RESTRICT C,
-        GLOBAL const cph_df* RESTRICT mu,
-        GLOBAL const cph_df* RESTRICT oldLambdas,
-        GLOBAL cph_df* RESTRICT lambdas,
-        GLOBAL cph_df* RESTRICT velocities) {
-    for (int k = GLOBAL_ID; k < numCoords; k += GLOBAL_SIZE) {
-        cph_df corr = df_from_float(0.0f);
-        for (int i = 0; i < numConstraints; i++)
-            corr = df_add(corr, df_mul(mu[i], C[i * numCoords + k]));
-        cph_df lam = df_sub(lambdas[k], corr);
-        lambdas[k] = lam;
-        velocities[k] = df_mul(df_sub(lam, oldLambdas[k]), invDt);
-    }
-}
-
-KERNEL void checkLambdaBoundsKernel(
-        int numCoords,
-        GLOBAL const cph_df* RESTRICT lambdas,
-        GLOBAL int* RESTRICT boundsError) {
-    cph_df loBound = df_from_float(-0.15f);
-    cph_df hiBound = df_from_float(1.15f);
-    for (int i = GLOBAL_ID; i < numCoords; i += GLOBAL_SIZE) {
-        cph_df lam = lambdas[i];
-        if (!(df_gt(lam, loBound) && df_lt(lam, hiBound)))
-            boundsError[0] = i + 1;
-    }
-}
-
-KERNEL void computeTitratableCharges(
-        int numTitratable,
-        GLOBAL const int4* RESTRICT titratableSiteMeta,
-        GLOBAL const cph_df* RESTRICT titratableState0Charge,
-        GLOBAL const cph_df* RESTRICT titratableStateBCharges,
-        GLOBAL const cph_df* RESTRICT lambdas,
-        GLOBAL real* RESTRICT titratableCharges) {
-    cph_df one = df_from_float(1.0f);
-    for (int i = GLOBAL_ID; i < numTitratable; i += GLOBAL_SIZE) {
-        int4 meta = titratableSiteMeta[i];
-        int firstCoord = meta.x;
-        int K = meta.y;
-        int bOffset = meta.z;
-        cph_df q0 = titratableState0Charge[i];
-        cph_df q = df_from_float(0.0f);
-        for (int k = 0; k < K; k++) {
-            cph_df lam = lambdas[firstCoord + k];
-            cph_df qB = titratableStateBCharges[bOffset + k];
-            q = df_add(q, df_add(df_mul(df_sub(one, lam), q0), df_mul(lam, qB)));
+    // 2. Collective Bussi V-rescale thermostat
+    if (applyBussi != 0) {
+        cph_df halfMass = df_mul(df_from_float(0.5f), lambdaMass);
+        cph_df ekinSum = df_from_float(0.0f);
+        for (int i = LOCAL_ID; i < numCoords; i += LOCAL_SIZE) {
+            cph_df v = velocities[i];
+            ekinSum = df_add(ekinSum, df_mul(halfMass, df_mul(v, v)));
         }
-        titratableCharges[i] = (real) df_hi(q);
+        tempEkin[LOCAL_ID] = ekinSum;
+        for (int offset = 1; offset < WORK_GROUP_SIZE; offset *= 2) {
+            SYNC_THREADS;
+            if (LOCAL_ID % (2 * offset) == 0 && LOCAL_ID + offset < WORK_GROUP_SIZE)
+                tempEkin[LOCAL_ID] = df_add(tempEkin[LOCAL_ID], tempEkin[LOCAL_ID + offset]);
+        }
+        if (LOCAL_ID == 0) {
+            cph_df ekinTotal = tempEkin[0];
+            cph_df zero = df_from_float(0.0f);
+            cph_df alpha = df_from_float(1.0f);
+            if (df_gt(ekinTotal, zero)) {
+                cph_df oneMinusF = df_sub(df_from_float(1.0f), factor);
+                cph_df r1Sq = df_mul(r1, r1);
+                cph_df term1 = df_mul(oneMinusF, df_sub(df_mul(df_mul(ekinRef, df_add(r1Sq, sumR2)), invNf), ekinTotal));
+                cph_df crossArg = df_mul(df_mul(df_mul(ekinRef, ekinTotal), invNf), df_mul(oneMinusF, factor));
+                cph_df term2 = df_mul(df_from_float(2.0f), df_mul(r1, df_sqrt(crossArg)));
+                cph_df ekinNew = df_add(ekinTotal, df_add(term1, term2));
+                alpha = df_gt(ekinNew, zero) ? df_sqrt(df_div(ekinNew, ekinTotal)) : zero;
+            }
+            sharedAlpha = alpha;
+        }
+        SYNC_THREADS;
+        cph_df alpha = sharedAlpha;
+        for (int i = LOCAL_ID; i < numCoords; i += LOCAL_SIZE) {
+            cph_df v = df_mul(velocities[i], alpha);
+            velocities[i] = v;
+            lambdas[i] = df_add(oldLambdas[i], df_mul(v, dt));
+        }
+        SYNC_THREADS;
+    }
+
+    // 3. Linear constraint projection (multisite + charge neutrality)
+    if (numConstraints > 0) {
+        for (int r = LOCAL_ID; r < numConstraints; r += LOCAL_SIZE) {
+            cph_df val = df_from_float(0.0f);
+            int base = r * numCoords;
+            for (int k = 0; k < numCoords; k++)
+                val = df_add(val, df_mul(C[base + k], lambdas[k]));
+            diff[r] = df_sub(val, C0[r]);
+        }
+        SYNC_THREADS;
+
+        for (int i = LOCAL_ID; i < numConstraints; i += LOCAL_SIZE) {
+            cph_df sum = df_from_float(0.0f);
+            int base = i * numConstraints;
+            for (int j = 0; j < numConstraints; j++)
+                sum = df_add(sum, df_mul(Ainv[base + j], diff[j]));
+            mu[i] = sum;
+        }
+        SYNC_THREADS;
+
+        for (int k = LOCAL_ID; k < numCoords; k += LOCAL_SIZE) {
+            cph_df corr = df_from_float(0.0f);
+            for (int i = 0; i < numConstraints; i++)
+                corr = df_add(corr, df_mul(mu[i], C[i * numCoords + k]));
+            cph_df lam = df_sub(lambdas[k], corr);
+            lambdas[k] = lam;
+            velocities[k] = df_mul(df_sub(lam, oldLambdas[k]), invDt);
+        }
+        SYNC_THREADS;
+    }
+
+    // 4. Bounds check
+    if (checkBounds != 0) {
+        cph_df loBound = df_from_float(-0.15f);
+        cph_df hiBound = df_from_float(1.15f);
+        for (int i = LOCAL_ID; i < numCoords; i += LOCAL_SIZE) {
+            cph_df lam = lambdas[i];
+            if (!(df_gt(lam, loBound) && df_lt(lam, hiBound)))
+                boundsError[0] = i + 1;
+        }
+    }
+
+    // 5. Compute titratable atomic charges
+    if (numTitratable > 0) {
+        cph_df one = df_from_float(1.0f);
+        for (int i = LOCAL_ID; i < numTitratable; i += LOCAL_SIZE) {
+            int4 meta = titratableSiteMeta[i];
+            int firstCoord = meta.x;
+            int K = meta.y;
+            int bOffset = meta.z;
+            cph_df q0 = titratableState0Charge[i];
+            cph_df q = df_from_float(0.0f);
+            for (int k = 0; k < K; k++) {
+                cph_df lam = lambdas[firstCoord + k];
+                cph_df qB = titratableStateBCharges[bOffset + k];
+                q = df_add(q, df_add(df_mul(df_sub(one, lam), q0), df_mul(lam, qB)));
+            }
+            titratableCharges[i] = (real) df_hi(q);
+        }
     }
 }

@@ -148,7 +148,6 @@ private:
     // GPU arrays: dynamic state
     ComputeArray lambdasDev, oldLambdasDev, velocitiesDev;
     ComputeArray dvdlElecDev, dvdlMMDev, dvdlPHDev, dvdlDwpDev, dvdlTotalDev;
-    ComputeArray energyMMDev, energyPHDev, energyDwpDev;
     ComputeArray lambdaEnergiesOutDev, boundsErrorDev;
 
     // GPU arrays: coordinate metadata, DWP, pKa, and phi->dvdlElec reduction
@@ -170,16 +169,8 @@ private:
     ComputeArray CDev, C0Dev, AinvDev, diffDev, muDev;
 
     // Compiled GPU kernels
-    ComputeKernel reducePhiKernel;
-    ComputeKernel evalLambdaKernel;
-    ComputeKernel reduceEnergyKernel;
-    ComputeKernel leapfrogKernel;
-    ComputeKernel bussiKernel;
-    ComputeKernel constraintDiffKernel;
-    ComputeKernel constraintMuKernel;
-    ComputeKernel constraintApplyKernel;
-    ComputeKernel checkBoundsKernel;
-    ComputeKernel computeChargesKernel;
+    ComputeKernel finalizePostPmeKernel;
+    ComputeKernel postStepKernel;
 };
 
 } // namespace OpenMM
