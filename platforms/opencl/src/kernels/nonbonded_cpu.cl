@@ -22,10 +22,6 @@ __kernel void computeNonbonded(
     mixed energy = 0;
     INIT_DERIVATIVES
     __local AtomData localData[TILE_SIZE];
-#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-    __local real localPhi[TILE_SIZE];
-    __local int localIsTit[TILE_SIZE];
-#endif
 
     // First loop: process tiles that contain exclusions.
 
@@ -38,9 +34,6 @@ __kernel void computeNonbonded(
 
         // Load the data for this tile.
 
-#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-        bool yHasTit = false;
-#endif
         for (int localAtomIndex = 0; localAtomIndex < TILE_SIZE; localAtomIndex++) {
             unsigned int j = y*TILE_SIZE + localAtomIndex;
             real4 tempPosq = posq[j];
@@ -49,12 +42,6 @@ __kernel void computeNonbonded(
             localData[localAtomIndex].z = tempPosq.z;
             localData[localAtomIndex].q = tempPosq.w;
             LOAD_LOCAL_PARAMETERS_FROM_GLOBAL
-#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-            int titFlag = isTitratable[j];
-            localIsTit[localAtomIndex] = titFlag;
-            if (titFlag != 0)
-                yHasTit = true;
-#endif
         }
         const bool hasExclusions = true;
         if (x == y) {
@@ -66,11 +53,6 @@ __kernel void computeNonbonded(
 #endif
                 unsigned int atom1 = x*TILE_SIZE+tgx;
                 real4 force = 0;
-#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-                const int isTit1 = isTitratable[atom1];
-                const bool tileHasTitratable = (isTit1 != 0);
-                real phi1 = 0;
-#endif
                 real4 posq1 = posq[atom1];
                 LOAD_ATOM1_PARAMETERS
                 for (unsigned int j = 0; j < TILE_SIZE; j++) {
@@ -94,10 +76,6 @@ __kernel void computeNonbonded(
                         real4 dEdR1 = (real4) 0;
                         real4 dEdR2 = (real4) 0;
 #endif
-#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-                        real dPhi1 = 0;
-                        real dPhi2 = 0;
-#endif
 #ifdef USE_EXCLUSIONS
                         bool isExcluded = (atom1 >= NUM_ATOMS || atom2 >= NUM_ATOMS || !(excl & 0x1));
 #endif
@@ -105,10 +83,6 @@ __kernel void computeNonbonded(
                         const real interactionScale = 0.5f;
                         COMPUTE_INTERACTION
                         energy += 0.5f*tempEnergy;
-#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-                        if (tileHasTitratable)
-                            phi1 += dPhi1;
-#endif
 #ifdef USE_SYMMETRIC
                         force.xyz -= delta.xyz*dEdR;
 #else
@@ -127,10 +101,6 @@ __kernel void computeNonbonded(
                 ATOMIC_ADD(&forceBuffers[atom1], (mm_ulong) realToFixedPoint(force.x));
                 ATOMIC_ADD(&forceBuffers[atom1+PADDED_NUM_ATOMS], (mm_ulong) realToFixedPoint(force.y));
                 ATOMIC_ADD(&forceBuffers[atom1+2*PADDED_NUM_ATOMS], (mm_ulong) realToFixedPoint(force.z));
-#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-                if (isTit1 != 0 && phi1 != 0)
-                    ATOMIC_ADD(&phiBuffer[atom1], (mm_ulong) realToFixedPoint(phi1));
-#endif
             }
         }
         else {
@@ -140,18 +110,10 @@ __kernel void computeNonbonded(
                 localData[tgx].fx = 0;
                 localData[tgx].fy = 0;
                 localData[tgx].fz = 0;
-#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-                localPhi[tgx] = 0;
-#endif
             }
             for (unsigned int tgx = 0; tgx < TILE_SIZE; tgx++) {
                 unsigned int atom1 = x*TILE_SIZE+tgx;
                 real4 force = 0;
-#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-                const int isTit1 = isTitratable[atom1];
-                const bool tileHasTitratable = (isTit1 != 0 || yHasTit);
-                real phi1 = 0;
-#endif
                 real4 posq1 = posq[atom1];
                 LOAD_ATOM1_PARAMETERS
 #ifdef USE_EXCLUSIONS
@@ -178,10 +140,6 @@ __kernel void computeNonbonded(
                         real4 dEdR1 = (real4) 0;
                         real4 dEdR2 = (real4) 0;
 #endif
-#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-                        real dPhi1 = 0;
-                        real dPhi2 = 0;
-#endif
 #ifdef USE_EXCLUSIONS
                         bool isExcluded = (atom1 >= NUM_ATOMS || atom2 >= NUM_ATOMS || !(excl & 0x1));
 #endif
@@ -189,12 +147,6 @@ __kernel void computeNonbonded(
                         const real interactionScale = 1.0f;
                         COMPUTE_INTERACTION
                         energy += tempEnergy;
-#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-                        if (tileHasTitratable) {
-                            phi1 += dPhi1;
-                            localPhi[j] += dPhi2;
-                        }
-#endif
 #ifdef USE_SYMMETRIC
                         delta.xyz *= dEdR;
                         force.xyz -= delta.xyz;
@@ -220,10 +172,6 @@ __kernel void computeNonbonded(
                 ATOMIC_ADD(&forceBuffers[atom1], (mm_ulong) realToFixedPoint(force.x));
                 ATOMIC_ADD(&forceBuffers[atom1+PADDED_NUM_ATOMS], (mm_ulong) realToFixedPoint(force.y));
                 ATOMIC_ADD(&forceBuffers[atom1+2*PADDED_NUM_ATOMS], (mm_ulong) realToFixedPoint(force.z));
-#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-                if (isTit1 != 0 && phi1 != 0)
-                    ATOMIC_ADD(&phiBuffer[atom1], (mm_ulong) realToFixedPoint(phi1));
-#endif
             }
 
             // Write results.
@@ -233,10 +181,6 @@ __kernel void computeNonbonded(
                 ATOMIC_ADD(&forceBuffers[offset], (mm_ulong) realToFixedPoint(localData[tgx].fx));
                 ATOMIC_ADD(&forceBuffers[offset+PADDED_NUM_ATOMS], (mm_ulong) realToFixedPoint(localData[tgx].fy));
                 ATOMIC_ADD(&forceBuffers[offset+2*PADDED_NUM_ATOMS], (mm_ulong) realToFixedPoint(localData[tgx].fz));
-#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-                if (localIsTit[tgx] != 0 && localPhi[tgx] != 0)
-                    ATOMIC_ADD(&phiBuffer[offset], (mm_ulong) realToFixedPoint(localPhi[tgx]));
-#endif
             }
         }
     }
@@ -296,9 +240,6 @@ __kernel void computeNonbonded(
         if (includeTile) {
             // Load the data for this tile.
 
-#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-            bool yHasTit = false;
-#endif
             for (int localAtomIndex = 0; localAtomIndex < TILE_SIZE; localAtomIndex++) {
 #ifdef USE_CUTOFF
                 unsigned int j = interactingAtoms[pos*TILE_SIZE+localAtomIndex];
@@ -316,19 +257,7 @@ __kernel void computeNonbonded(
                     localData[localAtomIndex].fx = 0;
                     localData[localAtomIndex].fy = 0;
                     localData[localAtomIndex].fz = 0;
-#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-                    int titFlag = isTitratable[j];
-                    localIsTit[localAtomIndex] = titFlag;
-                    if (titFlag != 0)
-                        yHasTit = true;
-#endif
                 }
-#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-                else {
-                    localIsTit[localAtomIndex] = 0;
-                }
-                localPhi[localAtomIndex] = 0;
-#endif
             }
 #ifdef USE_PERIODIC
             if (singlePeriodicCopy) {
@@ -342,11 +271,6 @@ __kernel void computeNonbonded(
                 for (unsigned int tgx = 0; tgx < TILE_SIZE; tgx++) {
                     unsigned int atom1 = x*TILE_SIZE+tgx;
                     real4 force = 0;
-#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-                    const int isTit1 = isTitratable[atom1];
-                    const bool tileHasTitratable = (isTit1 != 0 || yHasTit);
-                    real phi1 = 0;
-#endif
                     real4 posq1 = posq[atom1];
                     APPLY_PERIODIC_TO_POS_WITH_CENTER(posq1, blockCenterX)
                     LOAD_ATOM1_PARAMETERS
@@ -366,10 +290,6 @@ __kernel void computeNonbonded(
                             real4 dEdR1 = (real4) 0;
                             real4 dEdR2 = (real4) 0;
 #endif
-#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-                            real dPhi1 = 0;
-                            real dPhi2 = 0;
-#endif
 #ifdef USE_EXCLUSIONS
                             bool isExcluded = (atom1 >= NUM_ATOMS || atom2 >= NUM_ATOMS);
 #endif
@@ -377,12 +297,6 @@ __kernel void computeNonbonded(
                             const real interactionScale = 1.0f;
                             COMPUTE_INTERACTION
                             energy += tempEnergy;
-#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-                            if (tileHasTitratable) {
-                                phi1 += dPhi1;
-                                localPhi[j] += dPhi2;
-                            }
-#endif
 #ifdef USE_SYMMETRIC
                             delta.xyz *= dEdR;
                             force.xyz -= delta.xyz;
@@ -403,10 +317,6 @@ __kernel void computeNonbonded(
                     ATOMIC_ADD(&forceBuffers[atom1], (mm_ulong) realToFixedPoint(force.x));
                     ATOMIC_ADD(&forceBuffers[atom1+PADDED_NUM_ATOMS], (mm_ulong) realToFixedPoint(force.y));
                     ATOMIC_ADD(&forceBuffers[atom1+2*PADDED_NUM_ATOMS], (mm_ulong) realToFixedPoint(force.z));
-#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-                    if (isTit1 != 0 && phi1 != 0)
-                        ATOMIC_ADD(&phiBuffer[atom1], (mm_ulong) realToFixedPoint(phi1));
-#endif
                 }
             }
             else
@@ -417,11 +327,6 @@ __kernel void computeNonbonded(
                 for (unsigned int tgx = 0; tgx < TILE_SIZE; tgx++) {
                     unsigned int atom1 = x*TILE_SIZE+tgx;
                     real4 force = 0;
-#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-                    const int isTit1 = isTitratable[atom1];
-                    const bool tileHasTitratable = (isTit1 != 0 || yHasTit);
-                    real phi1 = 0;
-#endif
                     real4 posq1 = posq[atom1];
                     LOAD_ATOM1_PARAMETERS
                     for (unsigned int j = 0; j < TILE_SIZE; j++) {
@@ -445,10 +350,6 @@ __kernel void computeNonbonded(
                             real4 dEdR1 = (real4) 0;
                             real4 dEdR2 = (real4) 0;
 #endif
-#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-                            real dPhi1 = 0;
-                            real dPhi2 = 0;
-#endif
 #ifdef USE_EXCLUSIONS
                             bool isExcluded = (atom1 >= NUM_ATOMS || atom2 >= NUM_ATOMS);
 #endif
@@ -456,12 +357,6 @@ __kernel void computeNonbonded(
                             const real interactionScale = 1.0f;
                             COMPUTE_INTERACTION
                             energy += tempEnergy;
-#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-                            if (tileHasTitratable) {
-                                phi1 += dPhi1;
-                                localPhi[j] += dPhi2;
-                            }
-#endif
 #ifdef USE_SYMMETRIC
                             delta.xyz *= dEdR;
                             force.xyz -= delta.xyz;
@@ -484,10 +379,6 @@ __kernel void computeNonbonded(
                     ATOMIC_ADD(&forceBuffers[atom1], (mm_ulong) realToFixedPoint(force.x));
                     ATOMIC_ADD(&forceBuffers[atom1+PADDED_NUM_ATOMS], (mm_ulong) realToFixedPoint(force.y));
                     ATOMIC_ADD(&forceBuffers[atom1+2*PADDED_NUM_ATOMS], (mm_ulong) realToFixedPoint(force.z));
-#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-                    if (isTit1 != 0 && phi1 != 0)
-                        ATOMIC_ADD(&phiBuffer[atom1], (mm_ulong) realToFixedPoint(phi1));
-#endif
                 }
             }
 
@@ -503,10 +394,6 @@ __kernel void computeNonbonded(
                     ATOMIC_ADD(&forceBuffers[atom2], (mm_ulong) realToFixedPoint(localData[tgx].fx));
                     ATOMIC_ADD(&forceBuffers[atom2+PADDED_NUM_ATOMS], (mm_ulong) realToFixedPoint(localData[tgx].fy));
                     ATOMIC_ADD(&forceBuffers[atom2+2*PADDED_NUM_ATOMS], (mm_ulong) realToFixedPoint(localData[tgx].fz));
-#ifdef COMPUTE_ELECTROSTATIC_POTENTIAL
-                    if (localIsTit[tgx] != 0 && localPhi[tgx] != 0)
-                        ATOMIC_ADD(&phiBuffer[atom2], (mm_ulong) realToFixedPoint(localPhi[tgx]));
-#endif
                 }
             }
         }

@@ -47,7 +47,8 @@ class CommonCalcNonbondedForceKernel : public CalcNonbondedForceKernel {
 public:
     CommonCalcNonbondedForceKernel(std::string name, const Platform& platform, ComputeContext& cc, const System& system) : CalcNonbondedForceKernel(name, platform),
             hasInitializedKernel(false), cc(cc), pmeio(NULL), fixedTotalCharge(0.0), fixedEwaldSelfEnergy(0.0), stepsToSort(0),
-            hasConstantPH(false), nonbondedDirectComputedThisStep(false), nonbondedReciprocalComputedThisStep(false) {
+            hasConstantPH(false), includeDirectSpace(false), useDirectPhiBlockBounds(false),
+            nonbondedDirectComputedThisStep(false), nonbondedReciprocalComputedThisStep(false) {
     }
     ~CommonCalcNonbondedForceKernel();
     /**
@@ -164,6 +165,8 @@ private:
     ComputeArray scaled14Scales;
     ComputeArray titratableAtomsNb;
     ComputeArray titratableExclusionsDev;
+    ComputeArray titDirectExclOffsetDev, titDirectExclPartnersDev, titDirectExclBlockRangeDev;
+    ComputeArray titScaled14OffsetDev, titScaled14PartnersDev, titScaled14ScalesDev;
     ComputeSort sort;
     ComputeQueue pmeQueue;
     ComputeEvent pmeSyncEvent, paramsSyncEvent;
@@ -172,8 +175,7 @@ private:
     PmeIO* pmeio;
     SyncQueuePostComputation* syncQueue;
     ComputeKernel computeParamsKernel, computeExclusionParamsKernel, computePlasmaCorrectionKernel;
-    ComputeKernel scatterTitratableChargesKernel, updateScaled14ExceptionsKernel, updateTitratableExclusionsKernel;
-    ComputeKernel addScaled14PotentialsKernel, addSelfAndPlasmaPotentialsKernel, addConstantPHEwaldEnergyKernel;
+    ComputeKernel scatterAndUpdateTitratableKernel, computeDirectAndSelfPhiKernel, addConstantPHEwaldEnergyKernel;
     ComputeKernel ewaldSumsKernel, ewaldForcesKernel;
     ComputeKernel pmeGridIndexKernel, pmeDispersionGridIndexKernel;
     ComputeKernel pmeSpreadChargeKernel, pmeDispersionSpreadChargeKernel;
@@ -186,6 +188,8 @@ private:
     std::vector<Scaled14Entry> scaled14Entries;
     std::vector<TitratableExclusionEntry> titratableExclusionEntries;
     std::vector<int> titratableOrigAtoms;
+    std::vector<int> titDirectExclOffset, titDirectExclOrigPartners;
+    std::vector<int> titScaled14Offset, titScaled14OrigPartners;
     std::vector<char> isTitratableOrig;
     std::vector<std::string> paramNames;
     std::map<std::string, int> paramIndices;
@@ -200,7 +204,7 @@ private:
     int stepsToSort;
     bool usePmeQueue, deviceIsCpu, useFixedPointChargeSpreading, useCpuPme;
     bool hasCoulomb, hasLJ, doLJPME, usePosqCharges, recomputeParams, hasOffsets;
-    bool hasConstantPH, nonbondedDirectComputedThisStep, nonbondedReciprocalComputedThisStep;
+    bool hasConstantPH, includeDirectSpace, useDirectPhiBlockBounds, nonbondedDirectComputedThisStep, nonbondedReciprocalComputedThisStep;
     NonbondedMethod nonbondedMethod;
     static const int PmeOrder = 5;
 };

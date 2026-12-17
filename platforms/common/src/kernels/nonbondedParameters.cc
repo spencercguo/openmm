@@ -133,13 +133,31 @@ KERNEL void computePlasmaCorrection(GLOBAL real* RESTRICT chargeBuffer, GLOBAL m
 
 #ifdef HAS_CONSTANT_PH
 /**
- * Scatter GPU-updated titratable charges directly into baseParticleParams and posq/charge,
- * and update totalChargeBuffer[0] = fixedTotalCharge + sum(titratableCharges).
+ * Fused GPU parameter update: scatter titratable charges into baseParticleParams and posq/charge,
+ * update totalChargeBuffer[0], and update dynamic scaled 1-4 and titratable exclusion parameters.
  */
-KERNEL void scatterTitratableCharges(int numTitratable, GLOBAL const int* RESTRICT titratableAtoms,
-        GLOBAL const real* RESTRICT titratableCharges, GLOBAL float4* RESTRICT baseParticleParams,
-        GLOBAL real4* RESTRICT posq, GLOBAL real* RESTRICT charge,
-        real fixedTotalCharge, GLOBAL real* RESTRICT totalChargeBuffer) {
+KERNEL void scatterAndUpdateTitratableParameters(
+        int numTitratable,
+        GLOBAL const int* RESTRICT titratableAtoms,
+        GLOBAL const real* RESTRICT titratableCharges,
+        GLOBAL float4* RESTRICT baseParticleParams,
+        GLOBAL real4* RESTRICT posq,
+        GLOBAL real* RESTRICT charge,
+        real fixedTotalCharge,
+        GLOBAL real* RESTRICT totalChargeBuffer
+#ifdef HAS_SCALED14
+        , int numScaled14
+        , GLOBAL const int4* RESTRICT scaled14Atoms
+        , GLOBAL const real* RESTRICT scaled14Scales
+        , GLOBAL float4* RESTRICT baseExceptionParams
+        , GLOBAL float4* RESTRICT exceptionParams
+#endif
+#ifdef HAS_TITRATABLE_EXCLUSIONS
+        , int numTitExclusions
+        , GLOBAL const int4* RESTRICT titExclusions
+        , GLOBAL float4* RESTRICT exclusionParams
+#endif
+        ) {
     LOCAL real temp[WORK_GROUP_SIZE];
     real sumQ = 0;
     for (int i = LOCAL_ID; i < numTitratable; i += LOCAL_SIZE) {
@@ -161,16 +179,10 @@ KERNEL void scatterTitratableCharges(int numTitratable, GLOBAL const int* RESTRI
     }
     if (LOCAL_ID == 0)
         totalChargeBuffer[0] = fixedTotalCharge + temp[0];
-}
+    SYNC_THREADS;
 
-/**
- * Update dynamic scaled 1-4 exception charge products on GPU.
- */
-KERNEL void updateScaled14Exceptions(int numScaled14, GLOBAL const int4* RESTRICT scaled14Atoms,
-        GLOBAL const real* RESTRICT scaled14Scales, GLOBAL const real4* RESTRICT posq,
-        GLOBAL const real* RESTRICT charge, GLOBAL float4* RESTRICT baseExceptionParams,
-        GLOBAL float4* RESTRICT exceptionParams) {
-    for (int i = GLOBAL_ID; i < numScaled14; i += GLOBAL_SIZE) {
+#ifdef HAS_SCALED14
+    for (int i = LOCAL_ID; i < numScaled14; i += LOCAL_SIZE) {
         int4 info = scaled14Atoms[i];
         int slot = info.x;
         int atom1 = info.y;
@@ -187,15 +199,10 @@ KERNEL void updateScaled14Exceptions(int numScaled14, GLOBAL const int4* RESTRIC
         baseExceptionParams[slot].x = (float) qProd;
         exceptionParams[slot].x = (float) (ONE_4PI_EPS0 * qProd);
     }
-}
+#endif
 
-/**
- * Update reciprocal exclusion charge products only for exclusions involving titratable atoms.
- */
-KERNEL void updateTitratableExclusions(int numTitExclusions, GLOBAL const int4* RESTRICT titExclusions,
-        GLOBAL const real4* RESTRICT posq, GLOBAL const real* RESTRICT charge,
-        GLOBAL float4* RESTRICT exclusionParams) {
-    for (int i = GLOBAL_ID; i < numTitExclusions; i += GLOBAL_SIZE) {
+#ifdef HAS_TITRATABLE_EXCLUSIONS
+    for (int i = LOCAL_ID; i < numTitExclusions; i += LOCAL_SIZE) {
         int4 info = titExclusions[i];
         int slot = info.x;
         int atom1 = info.y;
@@ -207,6 +214,7 @@ KERNEL void updateTitratableExclusions(int numTitExclusions, GLOBAL const int4* 
 #endif
         exclusionParams[slot].x = (float) (ONE_4PI_EPS0 * chargeProd);
     }
+#endif
 }
 
 #ifdef INCLUDE_EWALD
@@ -242,65 +250,246 @@ KERNEL void addConstantPHEwaldEnergy(int numTitratable, GLOBAL const int* RESTRI
 #endif
 
 /**
- * Accumulate scaled 1-4 exception contributions to per-atom electrostatic potential phiBuffer.
+ * Decoupled titratable-only direct-space, scaled 1-4, self, and neutralizing plasma
+ * electrostatic potential (phi_i) kernel. One threadgroup of DIRECT_PHI_GROUP_SIZE
+ * threads processes one titratable atom without touching the main nonbonded kernel.
  */
-KERNEL void addScaled14Potentials(int numScaled14, GLOBAL const int4* RESTRICT scaled14Atoms,
-        GLOBAL const real* RESTRICT scaled14Scales, GLOBAL const real4* RESTRICT posq,
-        GLOBAL const real* RESTRICT charge, GLOBAL mm_ulong* RESTRICT phiBuffer,
-        GLOBAL const int* RESTRICT isTitratable,
-        real4 periodicBoxSize, real4 invPeriodicBoxSize, real4 periodicBoxVecX,
-        real4 periodicBoxVecY, real4 periodicBoxVecZ) {
-    for (int i = GLOBAL_ID; i < numScaled14; i += GLOBAL_SIZE) {
-        int4 info = scaled14Atoms[i];
-        int atom1 = info.y;
-        int atom2 = info.z;
-        int tit1 = isTitratable[atom1];
-        int tit2 = isTitratable[atom2];
-        if (tit1 == 0 && tit2 == 0)
-            continue;
-        real scale14 = scaled14Scales[i];
-        real4 pos1 = posq[atom1];
-        real4 pos2 = posq[atom2];
-#ifdef USE_POSQ_CHARGES
-        real q1 = pos1.w;
-        real q2 = pos2.w;
-#else
-        real q1 = charge[atom1];
-        real q2 = charge[atom2];
+KERNEL void computeConstantPHDirectAndSelfPhi(
+        int numTitratable,
+        int includeDirect,
+        int includeSelfAndPlasma,
+        real selfCoeff,
+        real plasmaFactor,
+        GLOBAL const int* RESTRICT titratableAtoms,
+        GLOBAL const real4* RESTRICT posq,
+        GLOBAL const real* RESTRICT charge,
+        GLOBAL const real* RESTRICT totalChargeBuffer,
+        GLOBAL const int* RESTRICT titExclOffset,
+        GLOBAL const int* RESTRICT titExclPartners,
+        GLOBAL const int2* RESTRICT titExclBlockRange,
+        GLOBAL const int* RESTRICT titScaled14Offset,
+        GLOBAL const int* RESTRICT titScaled14Partners,
+        GLOBAL const real* RESTRICT titScaled14Scales,
+        GLOBAL mm_ulong* RESTRICT phiBuffer,
+        real4 periodicBoxSize,
+        real4 invPeriodicBoxSize,
+        real4 periodicBoxVecX,
+        real4 periodicBoxVecY,
+        real4 periodicBoxVecZ
+#if CPH_USE_BLOCK_BOUNDS
+        , GLOBAL const real4* RESTRICT blockCenter
+        , GLOBAL const real4* RESTRICT blockBoundingBox
 #endif
-        if (q1 == 0 && q2 == 0)
-            continue;
-        real3 delta = make_real3(pos2.x-pos1.x, pos2.y-pos1.y, pos2.z-pos1.z);
-#ifdef EXCEPTIONS_ARE_PERIODIC
-        APPLY_PERIODIC_TO_DELTA(delta)
+        ) {
+    LOCAL mixed tempPhi[DIRECT_PHI_GROUP_SIZE];
+#if CPH_USE_BLOCK_BOUNDS
+    LOCAL int scan[DIRECT_PHI_GROUP_SIZE];
+    LOCAL int passingBlocks[DIRECT_PHI_GROUP_SIZE];
 #endif
-        real invR = RSQRT(delta.x*delta.x + delta.y*delta.y + delta.z*delta.z);
-        real pref = ONE_4PI_EPS0 * scale14 * invR;
-        if (tit1 != 0 && q2 != 0)
-            ATOMIC_ADD(&phiBuffer[atom1], (mm_ulong) realToFixedPoint(pref * q2));
-        if (tit2 != 0 && q1 != 0)
-            ATOMIC_ADD(&phiBuffer[atom2], (mm_ulong) realToFixedPoint(pref * q1));
-    }
-}
 
-/**
- * Accumulate Ewald/PME self-energy and neutralizing plasma contributions to phiBuffer for titratable atoms.
- */
-KERNEL void addSelfAndPlasmaPotentials(int numTitratable, GLOBAL const int* RESTRICT titratableAtoms,
-        real selfCoeff, GLOBAL const real* RESTRICT totalChargeBuffer,
-        real plasmaFactor, GLOBAL const real4* RESTRICT posq, GLOBAL const real* RESTRICT charge,
-        GLOBAL mm_ulong* RESTRICT phiBuffer) {
-    real plasmaCoeff = totalChargeBuffer[0] * plasmaFactor;
-    for (int i = GLOBAL_ID; i < numTitratable; i += GLOBAL_SIZE) {
-        int atom = titratableAtoms[i];
-#ifdef USE_POSQ_CHARGES
-        real q = posq[atom].w;
-#else
-        real q = charge[atom];
+    const int tid = LOCAL_ID;
+    for (int t = GROUP_ID; t < numTitratable; t += NUM_GROUPS) {
+    const int atom1 = titratableAtoms[t];
+    const real4 pos1 = posq[atom1];
+    mixed phiAcc = 0;
+
+#if CPH_HAS_COULOMB && CPH_INCLUDE_DIRECT_SPACE
+    if (includeDirect != 0) {
+        const int exclStart = titExclOffset[t];
+        const int exclEnd = titExclOffset[t + 1];
+        const int2 exclRange = titExclBlockRange[t];
+        const int exclMinBlock = exclRange.x;
+        const int exclMaxBlock = exclRange.y;
+
+#if CPH_USE_BLOCK_BOUNDS
+        const int isTriclinic = (periodicBoxVecY.x != (real) 0 || periodicBoxVecZ.x != (real) 0 || periodicBoxVecZ.y != (real) 0) ? 1 : 0;
+        const int warpInBlock = tid >> 5;
+        const int lane = tid & 31;
+        for (int blockBase = 0; blockBase < CPH_NUM_BLOCKS; blockBase += DIRECT_PHI_GROUP_SIZE) {
+            int b = blockBase + tid;
+            int includeBlock = 0;
+            if (b < CPH_NUM_BLOCKS) {
+                real4 bc = blockCenter[b];
+                real4 bs = blockBoundingBox[b];
+                real3 bd = make_real3(pos1.x - bc.x, pos1.y - bc.y, pos1.z - bc.z);
+#if CPH_USE_PERIODIC
+                APPLY_PERIODIC_TO_DELTA(bd)
 #endif
-        real phi = selfCoeff * q + plasmaCoeff;
-        if (phi != 0)
-            ATOMIC_ADD(&phiBuffer[atom], (mm_ulong) realToFixedPoint(phi));
+                real maxDist = (real) CPH_CUTOFF + bc.w;
+                if (bd.x*bd.x + bd.y*bd.y + bd.z*bd.z < maxDist*maxDist) {
+                    real dx = max((real) 0, fabs(bd.x) - bs.x);
+                    real dy = max((real) 0, fabs(bd.y) - bs.y);
+                    real dz = max((real) 0, fabs(bd.z) - bs.z);
+                    includeBlock = (dx*dx + dy*dy + dz*dz < (real) CPH_CUTOFF_SQUARED) ? 1 : 0;
+                }
+                if (isTriclinic && ((real) 0.5f*periodicBoxSize.z - bs.z < (real) CPH_CUTOFF || (real) 0.5f*periodicBoxSize.y - bs.y < (real) CPH_CUTOFF))
+                    includeBlock = 1;
+            }
+
+            scan[tid] = includeBlock;
+            SYNC_THREADS;
+            for (int offset = 1; offset < DIRECT_PHI_GROUP_SIZE; offset *= 2) {
+                int val = (tid >= offset) ? scan[tid - offset] : 0;
+                SYNC_THREADS;
+                if (tid >= offset)
+                    scan[tid] += val;
+                SYNC_THREADS;
+            }
+            int numPass = scan[DIRECT_PHI_GROUP_SIZE - 1];
+            if (includeBlock != 0)
+                passingBlocks[scan[tid] - 1] = b;
+            SYNC_THREADS;
+
+            for (int p = warpInBlock; p < numPass; p += 2) {
+                int pb = passingBlocks[p];
+                int j = pb * CPH_TILE_SIZE + lane;
+                if (j < CPH_NUM_ATOMS && j != atom1) {
+                    bool excluded = false;
+                    if (pb >= exclMinBlock && pb <= exclMaxBlock) {
+                        for (int e = exclStart; e < exclEnd; e++) {
+                            if (titExclPartners[e] == j) {
+                                excluded = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!excluded) {
+                        real4 pos2 = posq[j];
+#ifdef USE_POSQ_CHARGES
+                        real q2 = pos2.w;
+#else
+                        real q2 = charge[j];
+#endif
+                        if (q2 != (real) 0) {
+                            real3 delta = make_real3(pos2.x - pos1.x, pos2.y - pos1.y, pos2.z - pos1.z);
+#if CPH_USE_PERIODIC
+                            APPLY_PERIODIC_TO_DELTA(delta)
+#endif
+                            real r2 = delta.x*delta.x + delta.y*delta.y + delta.z*delta.z;
+                            if (r2 > (real) 0 && r2 < (real) CPH_CUTOFF_SQUARED) {
+                                real invR = RSQRT(r2);
+#if CPH_USE_EWALD
+                                real r = r2 * invR;
+                                real alphaR = (real) CPH_EWALD_ALPHA * r;
+                                real expAlphaRSqr = EXP(-alphaR * alphaR);
+#ifdef USE_DOUBLE_PRECISION
+                                real erfcAlphaR = erfc(alphaR);
+#else
+                                real erfcT = RECIP(1.0f + 0.3275911f * alphaR);
+                                real erfcAlphaR = (0.254829592f + (-0.284496736f + (1.421413741f + (-1.453152027f + 1.061405429f * erfcT) * erfcT) * erfcT) * erfcT) * erfcT * expAlphaRSqr;
+#endif
+                                phiAcc += (mixed) (q2 * ONE_4PI_EPS0 * erfcAlphaR * invR);
+#else
+                                phiAcc += (mixed) (q2 * ONE_4PI_EPS0 * (invR + (real) CPH_REACTION_FIELD_K * r2 - (real) CPH_REACTION_FIELD_C));
+#endif
+                            }
+                        }
+                    }
+                }
+            }
+            SYNC_THREADS;
+        }
+#else
+        for (int j = tid; j < CPH_NUM_ATOMS; j += DIRECT_PHI_GROUP_SIZE) {
+            if (j != atom1) {
+                int pb = j / CPH_TILE_SIZE;
+                bool excluded = false;
+                if (pb >= exclMinBlock && pb <= exclMaxBlock) {
+                    for (int e = exclStart; e < exclEnd; e++) {
+                        if (titExclPartners[e] == j) {
+                            excluded = true;
+                            break;
+                        }
+                    }
+                }
+                if (!excluded) {
+                    real4 pos2 = posq[j];
+#ifdef USE_POSQ_CHARGES
+                    real q2 = pos2.w;
+#else
+                    real q2 = charge[j];
+#endif
+                    if (q2 != (real) 0) {
+                        real3 delta = make_real3(pos2.x - pos1.x, pos2.y - pos1.y, pos2.z - pos1.z);
+#if CPH_USE_PERIODIC
+                        APPLY_PERIODIC_TO_DELTA(delta)
+#endif
+                        real r2 = delta.x*delta.x + delta.y*delta.y + delta.z*delta.z;
+#if CPH_USE_CUTOFF
+                        if (r2 > (real) 0 && r2 < (real) CPH_CUTOFF_SQUARED)
+#else
+                        if (r2 > (real) 0)
+#endif
+                        {
+                            real invR = RSQRT(r2);
+#if CPH_USE_EWALD
+                            real r = r2 * invR;
+                            real alphaR = (real) CPH_EWALD_ALPHA * r;
+                            real expAlphaRSqr = EXP(-alphaR * alphaR);
+#ifdef USE_DOUBLE_PRECISION
+                            real erfcAlphaR = erfc(alphaR);
+#else
+                            real erfcT = RECIP(1.0f + 0.3275911f * alphaR);
+                            real erfcAlphaR = (0.254829592f + (-0.284496736f + (1.421413741f + (-1.453152027f + 1.061405429f * erfcT) * erfcT) * erfcT) * erfcT) * erfcT * expAlphaRSqr;
+#endif
+                            phiAcc += (mixed) (q2 * ONE_4PI_EPS0 * erfcAlphaR * invR);
+#elif CPH_USE_CUTOFF
+                            phiAcc += (mixed) (q2 * ONE_4PI_EPS0 * (invR + (real) CPH_REACTION_FIELD_K * r2 - (real) CPH_REACTION_FIELD_C));
+#else
+                            phiAcc += (mixed) (q2 * ONE_4PI_EPS0 * invR);
+#endif
+                        }
+                    }
+                }
+            }
+        }
+#endif
+
+        const int s14Start = titScaled14Offset[t];
+        const int s14End = titScaled14Offset[t + 1];
+        for (int s = s14Start + tid; s < s14End; s += DIRECT_PHI_GROUP_SIZE) {
+            int j = titScaled14Partners[s];
+            real4 pos2 = posq[j];
+#ifdef USE_POSQ_CHARGES
+            real q2 = pos2.w;
+#else
+            real q2 = charge[j];
+#endif
+            if (q2 != (real) 0) {
+                real3 delta = make_real3(pos2.x - pos1.x, pos2.y - pos1.y, pos2.z - pos1.z);
+#ifdef EXCEPTIONS_ARE_PERIODIC
+                APPLY_PERIODIC_TO_DELTA(delta)
+#endif
+                real r2 = delta.x*delta.x + delta.y*delta.y + delta.z*delta.z;
+                if (r2 > (real) 0) {
+                    real invR = RSQRT(r2);
+                    phiAcc += (mixed) (ONE_4PI_EPS0 * titScaled14Scales[s] * invR * q2);
+                }
+            }
+        }
+    }
+#endif
+
+    tempPhi[tid] = phiAcc;
+    for (int offset = 1; offset < DIRECT_PHI_GROUP_SIZE; offset *= 2) {
+        SYNC_THREADS;
+        if (tid % (2 * offset) == 0 && tid + offset < DIRECT_PHI_GROUP_SIZE)
+            tempPhi[tid] += tempPhi[tid + offset];
+    }
+    if (tid == 0) {
+        mixed phiTotal = tempPhi[0];
+        if (includeSelfAndPlasma != 0) {
+#ifdef USE_POSQ_CHARGES
+            real q1 = pos1.w;
+#else
+            real q1 = charge[atom1];
+#endif
+            phiTotal += (mixed) (selfCoeff * q1 + totalChargeBuffer[0] * plasmaFactor);
+        }
+        if (phiTotal != (mixed) 0)
+            ATOMIC_ADD(&phiBuffer[atom1], (mm_ulong) ((mm_long) (phiTotal * (mixed) 4294967296.0f)));
+    }
+    SYNC_THREADS;
     }
 }
 #endif

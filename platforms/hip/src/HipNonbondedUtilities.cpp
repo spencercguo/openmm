@@ -689,8 +689,6 @@ hipFunction_t HipNonbondedUtilities::createInteractionKernel(const string& sourc
     stringstream shuffleWarpData;
     shuffleWarpData << "shflPosq = warpRotateLeft(shflPosq);\n";
     shuffleWarpData << "shflForce = warpRotateLeft(shflForce);\n";
-    if (context.getHasConstantPH())
-        shuffleWarpData << "if (tileHasTitratable) shflPhi = warpRotateLeft(shflPhi);\n";
     for (const ComputeParameterInfo& param : params) {
         shuffleWarpData<<"shfl"<<param.getName()<<"=warpRotateLeft(shfl"<<param.getName()<<");\n";
     }
@@ -712,8 +710,6 @@ hipFunction_t HipNonbondedUtilities::createInteractionKernel(const string& sourc
         defines["INCLUDE_FORCES"] = "1";
     if (includeEnergy)
         defines["INCLUDE_ENERGY"] = "1";
-    if (context.getHasConstantPH())
-        defines["COMPUTE_ELECTROSTATIC_POTENTIAL"] = "1";
     defines["THREAD_BLOCK_SIZE"] = context.intToString(forceThreadBlockSize);
     double maxCutoff = 0.0;
     for (int i = 0; i < 32; i++) {

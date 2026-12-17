@@ -660,8 +660,6 @@ CUfunction CudaNonbondedUtilities::createInteractionKernel(const string& source,
     shuffleWarpData << "shflForce.x = real_shfl(shflForce.x, tgx+1);\n";
     shuffleWarpData << "shflForce.y = real_shfl(shflForce.y, tgx+1);\n";
     shuffleWarpData << "shflForce.z = real_shfl(shflForce.z, tgx+1);\n";
-    if (context.getHasConstantPH())
-        shuffleWarpData << "if (tileHasTitratable) shflPhi = real_shfl(shflPhi, tgx+1);\n";
     for (const ComputeParameterInfo& param : params) {
         if (param.getNumComponents() == 1)
             shuffleWarpData<<"shfl"<<param.getName()<<"=real_shfl(shfl"<<param.getName()<<", tgx+1);\n";
@@ -693,8 +691,6 @@ CUfunction CudaNonbondedUtilities::createInteractionKernel(const string& source,
         defines["INCLUDE_FORCES"] = "1";
     if (includeEnergy)
         defines["INCLUDE_ENERGY"] = "1";
-    if (context.getHasConstantPH())
-        defines["COMPUTE_ELECTROSTATIC_POTENTIAL"] = "1";
     defines["THREAD_BLOCK_SIZE"] = context.intToString(forceThreadBlockSize);
     double maxCutoff = 0.0;
     for (int i = 0; i < 32; i++) {
