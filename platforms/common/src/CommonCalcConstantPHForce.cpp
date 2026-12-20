@@ -86,18 +86,6 @@ void ensureArraySize(ComputeContext& cc, ComputeArray& arr, size_t size, const s
     }
 }
 
-void ensureDfArraySize(ComputeContext& cc, ComputeArray& arr, size_t size, const string& name, bool& resized) {
-    size_t targetSize = max<size_t>(1, size);
-    if (!arr.isInitialized()) {
-        int elemSize = cc.getUseDoublePrecision() ? sizeof(double) : sizeof(mm_float2);
-        arr.initialize(cc, targetSize, elemSize, name);
-    }
-    else if (arr.getSize() != targetSize) {
-        arr.resize(targetSize);
-        resized = true;
-    }
-}
-
 } // namespace
 
 class CommonCalcConstantPHForceKernel::ForceInfo : public ComputeForceInfo {
@@ -161,9 +149,21 @@ private:
 CommonCalcConstantPHForceKernel::~CommonCalcConstantPHForceKernel() {
 }
 
+void CommonCalcConstantPHForceKernel::ensureDfArraySize(ComputeArray& arr, size_t size, const string& name, bool& resized) {
+    size_t targetSize = max<size_t>(1, size);
+    if (!arr.isInitialized()) {
+        int elemSize = useNativeDouble ? sizeof(double) : sizeof(mm_float2);
+        arr.initialize(cc, targetSize, elemSize, name);
+    }
+    else if (arr.getSize() != targetSize) {
+        arr.resize(targetSize);
+        resized = true;
+    }
+}
+
 void CommonCalcConstantPHForceKernel::uploadDfArray(ComputeArray& arr, const vector<double>& values) {
     size_t targetSize = max<size_t>(1, values.size());
-    if (cc.getUseDoublePrecision()) {
+    if (useNativeDouble) {
         vector<double> buf(targetSize, 0.0);
         for (size_t i = 0; i < values.size(); i++)
             buf[i] = values[i];
@@ -184,7 +184,7 @@ void CommonCalcConstantPHForceKernel::downloadDfArray(ComputeArray& arr, vector<
     out.resize(count);
     if (count == 0)
         return;
-    if (cc.getUseDoublePrecision()) {
+    if (useNativeDouble) {
         vector<double> buf(arr.getSize());
         arr.download(buf);
         for (int i = 0; i < count; i++)
@@ -199,7 +199,7 @@ void CommonCalcConstantPHForceKernel::downloadDfArray(ComputeArray& arr, vector<
 }
 
 void CommonCalcConstantPHForceKernel::setDfArg(ComputeKernel kernel, int index, double value) {
-    if (cc.getUseDoublePrecision()) {
+    if (useNativeDouble) {
         kernel->setArg(index, value);
     }
     else {
@@ -212,6 +212,12 @@ void CommonCalcConstantPHForceKernel::setDfArg(ComputeKernel kernel, int index, 
 void CommonCalcConstantPHForceKernel::initialize(const System& system, const ConstantPHForce& force) {
     ContextSelector selector(cc);
     const int numParticles = system.getNumParticles();
+
+    useNativeDouble = cc.getSupportsDoublePrecision();
+    int maxWg = min(cc.getIsCPU() ? ComputeContext::ThreadBlockSize : 128, cc.getMaxThreadBlockSize());
+    workGroupSize = 1;
+    while (workGroupSize * 2 <= maxWg)
+        workGroupSize *= 2;
 
     cc.setHasConstantPH(true);
     if (!cc.getElectrostaticPotential().isInitialized()) {
@@ -253,18 +259,18 @@ void CommonCalcConstantPHForceKernel::initialize(const System& system, const Con
         initVel[i] = state.coords[i].velocity;
     }
     bool unused = false;
-    ensureDfArraySize(cc, lambdasDev, numCoords, "cphLambdas", unused);
-    ensureDfArraySize(cc, oldLambdasDev, numCoords, "cphOldLambdas", unused);
-    ensureDfArraySize(cc, velocitiesDev, numCoords, "cphVelocities", unused);
-    ensureDfArraySize(cc, dvdlElecDev, numCoords, "cphDvdlElec", unused);
-    ensureDfArraySize(cc, dvdlMMDev, numCoords, "cphDvdlMM", unused);
-    ensureDfArraySize(cc, dvdlPHDev, numCoords, "cphDvdlPH", unused);
-    ensureDfArraySize(cc, dvdlDwpDev, numCoords, "cphDvdlDwp", unused);
-    ensureDfArraySize(cc, dvdlTotalDev, numCoords, "cphDvdlTotal", unused);
-    ensureDfArraySize(cc, lambdaEnergiesOutDev, 4, "cphLambdaEnergiesOut", unused);
+    ensureDfArraySize(lambdasDev, numCoords, "cphLambdas", unused);
+    ensureDfArraySize(oldLambdasDev, numCoords, "cphOldLambdas", unused);
+    ensureDfArraySize(velocitiesDev, numCoords, "cphVelocities", unused);
+    ensureDfArraySize(dvdlElecDev, numCoords, "cphDvdlElec", unused);
+    ensureDfArraySize(dvdlMMDev, numCoords, "cphDvdlMM", unused);
+    ensureDfArraySize(dvdlPHDev, numCoords, "cphDvdlPH", unused);
+    ensureDfArraySize(dvdlDwpDev, numCoords, "cphDvdlDwp", unused);
+    ensureDfArraySize(dvdlTotalDev, numCoords, "cphDvdlTotal", unused);
+    ensureDfArraySize(lambdaEnergiesOutDev, 4, "cphLambdaEnergiesOut", unused);
     ensureArraySize<int>(cc, boundsErrorDev, 1, "cphBoundsError", unused);
-    ensureDfArraySize(cc, diffDev, numConstraints, "cphConstraintDiff", unused);
-    ensureDfArraySize(cc, muDev, numConstraints, "cphConstraintMu", unused);
+    ensureDfArraySize(diffDev, numConstraints, "cphConstraintDiff", unused);
+    ensureDfArraySize(muDev, numConstraints, "cphConstraintMu", unused);
 
     uploadDfArray(lambdasDev, initLam);
     uploadDfArray(oldLambdasDev, initLam);
@@ -282,6 +288,9 @@ void CommonCalcConstantPHForceKernel::initialize(const System& system, const Con
     // Compile GPU kernels.
     map<string, string> defines;
     defines["WORK_GROUP_SIZE"] = cc.intToString(workGroupSize);
+    defines["CPH_LARGE_COORD_THRESHOLD"] = cc.intToString(LargeCoordAtomThreshold);
+    if (useNativeDouble)
+        defines["CPH_USE_NATIVE_DOUBLE"] = "1";
     ComputeProgram program = cc.compileProgram(CommonKernelSources::constantPH, defines);
     finalizePostPmeKernel = program->createKernel("finalizeConstantPHPostPme");
     postStepKernel = program->createKernel("integrateAndConstrainLambda");
@@ -319,6 +328,7 @@ void CommonCalcConstantPHForceKernel::rebuildParameterBuffers(bool allocateBuffe
     vector<double> coordRefPkaVec(max(1, numCoords), 0.0);
     vector<double> dwpParamsVec(max(1, 10 * numCoords), 0.0);
     vector<int> coordAtomOffsetVec(max(1, numCoords + 1), 0);
+    vector<int> largeAtomCoordsVec;
     coordTermOrigAtoms.clear();
     vector<double> coordTermChargeDiffVec;
 
@@ -334,7 +344,11 @@ void CommonCalcConstantPHForceKernel::rebuildParameterBuffers(bool allocateBuffe
         coordRefPkaVec[k] = c.refPka;
         for (int j = 0; j < 10; j++)
             dwpParamsVec[10 * k + j] = c.dwpParams[j];
-        coordAtomOffsetVec[k] = static_cast<int>(coordTermOrigAtoms.size());
+        // Slots 2 (e1) and 3 (e10) are unused on GPU; store precomputed 1/s^2 and 1/a^2.
+        dwpParamsVec[10 * k + 2] = (c.dwpParams[0] != 0.0) ? (1.0 / (c.dwpParams[0] * c.dwpParams[0])) : 0.0;
+        dwpParamsVec[10 * k + 3] = (c.dwpParams[6] != 0.0) ? (1.0 / (c.dwpParams[6] * c.dwpParams[6])) : 0.0;
+        int startAtomOffset = static_cast<int>(coordTermOrigAtoms.size());
+        coordAtomOffsetVec[k] = startAtomOffset;
         const int nAtoms = static_cast<int>(c.chargeDiff.size());
         for (int copy = 0; copy < c.bufferMultiplier; copy++) {
             int offset = copy * nAtoms;
@@ -343,8 +357,13 @@ void CommonCalcConstantPHForceKernel::rebuildParameterBuffers(bool allocateBuffe
                 coordTermChargeDiffVec.push_back(c.chargeDiff[j]);
             }
         }
+        if (static_cast<int>(coordTermOrigAtoms.size()) - startAtomOffset > LargeCoordAtomThreshold)
+            largeAtomCoordsVec.push_back(k);
     }
     coordAtomOffsetVec[numCoords] = static_cast<int>(coordTermOrigAtoms.size());
+    numLargeAtomCoords = static_cast<int>(largeAtomCoordsVec.size());
+    if (largeAtomCoordsVec.empty())
+        largeAtomCoordsVec.push_back(0);
 
     vector<int> coordTermDevAtoms(max<size_t>(1, coordTermOrigAtoms.size()), 0);
     for (size_t i = 0; i < coordTermOrigAtoms.size(); i++)
@@ -352,11 +371,12 @@ void CommonCalcConstantPHForceKernel::rebuildParameterBuffers(bool allocateBuffe
 
     ensureArraySize<mm_int4>(cc, coordMetaDev, coordMetaVec.size(), "cphCoordMeta", resized);
     ensureArraySize<int>(cc, coordBufferMultDev, coordBufferMultVec.size(), "cphCoordBufferMult", resized);
-    ensureDfArraySize(cc, coordRefPkaDev, coordRefPkaVec.size(), "cphCoordRefPka", resized);
-    ensureDfArraySize(cc, dwpParamsDev, dwpParamsVec.size(), "cphDwpParams", resized);
+    ensureDfArraySize(coordRefPkaDev, coordRefPkaVec.size(), "cphCoordRefPka", resized);
+    ensureDfArraySize(dwpParamsDev, dwpParamsVec.size(), "cphDwpParams", resized);
     ensureArraySize<int>(cc, coordAtomOffsetDev, coordAtomOffsetVec.size(), "cphCoordAtomOffset", resized);
     ensureArraySize<int>(cc, coordTermAtomsDev, coordTermDevAtoms.size(), "cphCoordTermAtoms", resized);
-    ensureDfArraySize(cc, coordTermChargeDiffDev, coordTermChargeDiffVec.size(), "cphCoordTermChargeDiff", resized);
+    ensureDfArraySize(coordTermChargeDiffDev, coordTermChargeDiffVec.size(), "cphCoordTermChargeDiff", resized);
+    ensureArraySize<int>(cc, largeAtomCoordsDev, largeAtomCoordsVec.size(), "cphLargeAtomCoords", resized);
 
     coordMetaDev.upload(coordMetaVec);
     coordBufferMultDev.upload(coordBufferMultVec);
@@ -365,6 +385,7 @@ void CommonCalcConstantPHForceKernel::rebuildParameterBuffers(bool allocateBuffe
     coordAtomOffsetDev.upload(coordAtomOffsetVec);
     coordTermAtomsDev.upload(coordTermDevAtoms);
     uploadDfArray(coordTermChargeDiffDev, coordTermChargeDiffVec);
+    largeAtomCoordsDev.upload(largeAtomCoordsVec);
 
     // 2. 1D and multisite calibration polynomial tables
     vector<int> poly1DOffsetVec(max(1, numCoords), 0);
@@ -480,17 +501,17 @@ void CommonCalcConstantPHForceKernel::rebuildParameterBuffers(bool allocateBuffe
 
     ensureArraySize<int>(cc, poly1DOffsetDev, poly1DOffsetVec.size(), "cphPoly1DOffset", resized);
     ensureArraySize<int>(cc, poly1DCountDev, poly1DCountVec.size(), "cphPoly1DCount", resized);
-    ensureDfArraySize(cc, poly1DCoeffsDev, poly1DCoeffsVec.size(), "cphPoly1DCoeffs", resized);
+    ensureDfArraySize(poly1DCoeffsDev, poly1DCoeffsVec.size(), "cphPoly1DCoeffs", resized);
     ensureArraySize<int>(cc, multiDvdlTermOffsetDev, multiDvdlTermOffsetVec.size(), "cphMultiDvdlOffset", resized);
     ensureArraySize<int>(cc, multiDvdlTermCountDev, multiDvdlTermCountVec.size(), "cphMultiDvdlCount", resized);
-    ensureDfArraySize(cc, multiDvdlTermCoeffsDev, multiDvdlTermCoeffsVec.size(), "cphMultiDvdlCoeffs", resized);
+    ensureDfArraySize(multiDvdlTermCoeffsDev, multiDvdlTermCoeffsVec.size(), "cphMultiDvdlCoeffs", resized);
     ensureArraySize<int>(cc, multiDvdlTermVarStartDev, max<size_t>(1, multiDvdlTermVarStartVec.size()), "cphMultiDvdlVarStart", resized);
     ensureArraySize<int>(cc, multiDvdlTermVarEndDev, max<size_t>(1, multiDvdlTermVarEndVec.size()), "cphMultiDvdlVarEnd", resized);
     ensureArraySize<int>(cc, multiEnergyTermOffsetDev, multiEnergyTermOffsetVec.size(), "cphMultiEnergyOffset", resized);
     ensureArraySize<int>(cc, multiEnergyTermCountDev, multiEnergyTermCountVec.size(), "cphMultiEnergyCount", resized);
     ensureArraySize<int>(cc, multiEnergyTermCoordKDev, max<size_t>(1, multiEnergyTermCoordKVec.size()), "cphMultiEnergyCoordK", resized);
-    ensureDfArraySize(cc, multiEnergyTermCoeffDiffDev, multiEnergyTermCoeffDiffVec.size(), "cphMultiEnergyCoeffDiff", resized);
-    ensureDfArraySize(cc, multiEnergyTermInvDegPlus1Dev, multiEnergyTermInvDegPlus1Vec.size(), "cphMultiEnergyInvDeg", resized);
+    ensureDfArraySize(multiEnergyTermCoeffDiffDev, multiEnergyTermCoeffDiffVec.size(), "cphMultiEnergyCoeffDiff", resized);
+    ensureDfArraySize(multiEnergyTermInvDegPlus1Dev, multiEnergyTermInvDegPlus1Vec.size(), "cphMultiEnergyInvDeg", resized);
     ensureArraySize<int>(cc, multiEnergyTermVarStartDev, max<size_t>(1, multiEnergyTermVarStartVec.size()), "cphMultiEnergyVarStart", resized);
     ensureArraySize<int>(cc, multiEnergyTermVarEndDev, max<size_t>(1, multiEnergyTermVarEndVec.size()), "cphMultiEnergyVarEnd", resized);
     ensureArraySize<int>(cc, multiPolyVarCoordDev, max<size_t>(1, multiPolyVarCoordVec.size()), "cphMultiPolyVarCoord", resized);
@@ -557,8 +578,8 @@ void CommonCalcConstantPHForceKernel::rebuildParameterBuffers(bool allocateBuffe
     if (!titratableChargesDev.isInitialized())
         titratableChargesDev.initialize(cc, max(1, numTitratable), cc.getUseDoublePrecision() ? sizeof(double) : sizeof(float), "cphTitratableCharges");
     ensureArraySize<mm_int4>(cc, titratableSiteMetaDev, titSiteMetaVec.size(), "cphTitratableSiteMeta", resized);
-    ensureDfArraySize(cc, titratableState0ChargeDev, titState0ChargeVec.size(), "cphTitratableState0Charge", resized);
-    ensureDfArraySize(cc, titratableStateBChargesDev, titStateBChargesVec.size(), "cphTitratableStateBCharges", resized);
+    ensureDfArraySize(titratableState0ChargeDev, titState0ChargeVec.size(), "cphTitratableState0Charge", resized);
+    ensureDfArraySize(titratableStateBChargesDev, titStateBChargesVec.size(), "cphTitratableStateBCharges", resized);
 
     titratableAtomsDev.upload(titAtomsDevVec);
     titratableSiteMetaDev.upload(titSiteMetaVec);
@@ -567,9 +588,9 @@ void CommonCalcConstantPHForceKernel::rebuildParameterBuffers(bool allocateBuffe
 
     // 4. Constraint matrices (only uploaded at initialize or if present)
     if (allocateBuffers) {
-        ensureDfArraySize(cc, CDev, state.C.size(), "cphConstraintC", resized);
-        ensureDfArraySize(cc, C0Dev, state.C0.size(), "cphConstraintC0", resized);
-        ensureDfArraySize(cc, AinvDev, state.A_inv.size(), "cphConstraintAinv", resized);
+        ensureDfArraySize(CDev, state.C.size(), "cphConstraintC", resized);
+        ensureDfArraySize(C0Dev, state.C0.size(), "cphConstraintC0", resized);
+        ensureDfArraySize(AinvDev, state.A_inv.size(), "cphConstraintAinv", resized);
         uploadDfArray(CDev, state.C);
         uploadDfArray(C0Dev, state.C0);
         uploadDfArray(AinvDev, state.A_inv);
@@ -604,6 +625,8 @@ void CommonCalcConstantPHForceKernel::rebuildParameterBuffers(bool allocateBuffe
         finalizePostPmeKernel->setArg(31, multiEnergyTermVarEndDev);
         finalizePostPmeKernel->setArg(32, multiPolyVarCoordDev);
         finalizePostPmeKernel->setArg(33, multiPolyVarExpDev);
+        finalizePostPmeKernel->setArg(40, numLargeAtomCoords);
+        finalizePostPmeKernel->setArg(41, largeAtomCoordsDev);
 
         postStepKernel->setArg(13, coordBufferMultDev);
         postStepKernel->setArg(28, titratableSiteMetaDev);
@@ -658,6 +681,8 @@ void CommonCalcConstantPHForceKernel::ensureKernelArgsBound() {
     finalizePostPmeKernel->addArg(dvdlTotalDev);
     finalizePostPmeKernel->addArg(lambdaEnergiesOutDev);
     finalizePostPmeKernel->addArg(cc.getEnergyBuffer());
+    finalizePostPmeKernel->addArg(numLargeAtomCoords);
+    finalizePostPmeKernel->addArg(largeAtomCoordsDev);
 
     postStepKernel->addArg(numCoords);
     postStepKernel->addArg(numConstraints);
@@ -714,6 +739,7 @@ void CommonCalcConstantPHForceKernel::finalizePostPme() {
     finalizePostPmeKernel->setArg(4, addToEnergyBuffer);
     setDfArg(finalizePostPmeKernel, 5, pH);
     setDfArg(finalizePostPmeKernel, 6, kBTln10);
+    finalizePostPmeKernel->setArg(40, numLargeAtomCoords);
     finalizePostPmeKernel->execute(workGroupSize, workGroupSize);
 }
 

@@ -158,7 +158,7 @@ KERNEL void scatterAndUpdateTitratableParameters(
         , GLOBAL float4* RESTRICT exclusionParams
 #endif
         ) {
-    LOCAL real temp[WORK_GROUP_SIZE];
+    LOCAL real temp[SCATTER_GROUP_SIZE];
     real sumQ = 0;
     for (int i = LOCAL_ID; i < numTitratable; i += LOCAL_SIZE) {
         int atom = titratableAtoms[i];
@@ -172,10 +172,10 @@ KERNEL void scatterAndUpdateTitratableParameters(
         sumQ += q;
     }
     temp[LOCAL_ID] = sumQ;
-    for (int i = 1; i < WORK_GROUP_SIZE; i *= 2) {
+    for (int i = SCATTER_GROUP_SIZE / 2; i > 0; i >>= 1) {
         SYNC_THREADS;
-        if (LOCAL_ID%(i*2) == 0 && LOCAL_ID+i < WORK_GROUP_SIZE)
-            temp[LOCAL_ID] += temp[LOCAL_ID+i];
+        if (LOCAL_ID < i)
+            temp[LOCAL_ID] += temp[LOCAL_ID + i];
     }
     if (LOCAL_ID == 0)
         totalChargeBuffer[0] = fixedTotalCharge + temp[0];
@@ -283,7 +283,11 @@ KERNEL void computeConstantPHDirectAndSelfPhi(
         ) {
     LOCAL mixed tempPhi[DIRECT_PHI_GROUP_SIZE];
 #if CPH_USE_BLOCK_BOUNDS
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    LOCAL int warpCounts[DIRECT_PHI_GROUP_SIZE / 32];
+#else
     LOCAL int scan[DIRECT_PHI_GROUP_SIZE];
+#endif
     LOCAL int passingBlocks[DIRECT_PHI_GROUP_SIZE];
 #endif
 
@@ -326,6 +330,16 @@ KERNEL void computeConstantPHDirectAndSelfPhi(
                     includeBlock = 1;
             }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            unsigned int mask = __ballot_sync(0xffffffffu, includeBlock != 0);
+            int warpCount = __popc(mask);
+            int laneOffset = __popc(mask & ((1u << lane) - 1u));
+            if (lane == 0)
+                warpCounts[warpInBlock] = warpCount;
+            SYNC_THREADS;
+            int writeIdx = ((warpInBlock == 0) ? 0 : warpCounts[0]) + laneOffset;
+            int numPass = warpCounts[0] + warpCounts[1];
+#else
             scan[tid] = includeBlock;
             SYNC_THREADS;
             for (int offset = 1; offset < DIRECT_PHI_GROUP_SIZE; offset *= 2) {
@@ -335,53 +349,57 @@ KERNEL void computeConstantPHDirectAndSelfPhi(
                     scan[tid] += val;
                 SYNC_THREADS;
             }
+            int writeIdx = scan[tid] - 1;
             int numPass = scan[DIRECT_PHI_GROUP_SIZE - 1];
-            if (includeBlock != 0)
-                passingBlocks[scan[tid] - 1] = b;
-            SYNC_THREADS;
+#endif
+            if (numPass > 0) {
+                if (includeBlock != 0)
+                    passingBlocks[writeIdx] = b;
+                SYNC_THREADS;
 
-            for (int p = warpInBlock; p < numPass; p += 2) {
-                int pb = passingBlocks[p];
-                int j = pb * CPH_TILE_SIZE + lane;
-                if (j < CPH_NUM_ATOMS && j != atom1) {
-                    bool excluded = false;
-                    if (pb >= exclMinBlock && pb <= exclMaxBlock) {
-                        for (int e = exclStart; e < exclEnd; e++) {
-                            if (titExclPartners[e] == j) {
-                                excluded = true;
-                                break;
+                for (int p = warpInBlock; p < numPass; p += 2) {
+                    int pb = passingBlocks[p];
+                    int j = pb * CPH_TILE_SIZE + lane;
+                    if (j < CPH_NUM_ATOMS && j != atom1) {
+                        bool excluded = false;
+                        if (pb >= exclMinBlock && pb <= exclMaxBlock) {
+                            for (int e = exclStart; e < exclEnd; e++) {
+                                if (titExclPartners[e] == j) {
+                                    excluded = true;
+                                    break;
+                                }
                             }
                         }
-                    }
-                    if (!excluded) {
-                        real4 pos2 = posq[j];
+                        if (!excluded) {
+                            real4 pos2 = posq[j];
 #ifdef USE_POSQ_CHARGES
-                        real q2 = pos2.w;
+                            real q2 = pos2.w;
 #else
-                        real q2 = charge[j];
+                            real q2 = charge[j];
 #endif
-                        if (q2 != (real) 0) {
-                            real3 delta = make_real3(pos2.x - pos1.x, pos2.y - pos1.y, pos2.z - pos1.z);
+                            if (q2 != (real) 0) {
+                                real3 delta = make_real3(pos2.x - pos1.x, pos2.y - pos1.y, pos2.z - pos1.z);
 #if CPH_USE_PERIODIC
-                            APPLY_PERIODIC_TO_DELTA(delta)
+                                APPLY_PERIODIC_TO_DELTA(delta)
 #endif
-                            real r2 = delta.x*delta.x + delta.y*delta.y + delta.z*delta.z;
-                            if (r2 > (real) 0 && r2 < (real) CPH_CUTOFF_SQUARED) {
-                                real invR = RSQRT(r2);
+                                real r2 = delta.x*delta.x + delta.y*delta.y + delta.z*delta.z;
+                                if (r2 > (real) 0 && r2 < (real) CPH_CUTOFF_SQUARED) {
+                                    real invR = RSQRT(r2);
 #if CPH_USE_EWALD
-                                real r = r2 * invR;
-                                real alphaR = (real) CPH_EWALD_ALPHA * r;
-                                real expAlphaRSqr = EXP(-alphaR * alphaR);
+                                    real r = r2 * invR;
+                                    real alphaR = (real) CPH_EWALD_ALPHA * r;
+                                    real expAlphaRSqr = EXP(-alphaR * alphaR);
 #ifdef USE_DOUBLE_PRECISION
-                                real erfcAlphaR = erfc(alphaR);
+                                    real erfcAlphaR = erfc(alphaR);
 #else
-                                real erfcT = RECIP(1.0f + 0.3275911f * alphaR);
-                                real erfcAlphaR = (0.254829592f + (-0.284496736f + (1.421413741f + (-1.453152027f + 1.061405429f * erfcT) * erfcT) * erfcT) * erfcT) * erfcT * expAlphaRSqr;
+                                    real erfcT = RECIP(1.0f + 0.3275911f * alphaR);
+                                    real erfcAlphaR = (0.254829592f + (-0.284496736f + (1.421413741f + (-1.453152027f + 1.061405429f * erfcT) * erfcT) * erfcT) * erfcT) * erfcT * expAlphaRSqr;
 #endif
-                                phiAcc += (mixed) (q2 * ONE_4PI_EPS0 * erfcAlphaR * invR);
+                                    phiAcc += (mixed) (q2 * ONE_4PI_EPS0 * erfcAlphaR * invR);
 #else
-                                phiAcc += (mixed) (q2 * ONE_4PI_EPS0 * (invR + (real) CPH_REACTION_FIELD_K * r2 - (real) CPH_REACTION_FIELD_C));
+                                    phiAcc += (mixed) (q2 * ONE_4PI_EPS0 * (invR + (real) CPH_REACTION_FIELD_K * r2 - (real) CPH_REACTION_FIELD_C));
 #endif
+                                }
                             }
                         }
                     }
@@ -470,14 +488,26 @@ KERNEL void computeConstantPHDirectAndSelfPhi(
     }
 #endif
 
+    mixed phiTotal = 0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    for (int offset = 16; offset > 0; offset >>= 1)
+        phiAcc += __shfl_down_sync(0xffffffffu, phiAcc, offset);
+    if ((tid & 31) == 0)
+        tempPhi[tid >> 5] = phiAcc;
+    SYNC_THREADS;
+    if (tid == 0)
+        phiTotal = tempPhi[0] + tempPhi[1];
+#else
     tempPhi[tid] = phiAcc;
-    for (int offset = 1; offset < DIRECT_PHI_GROUP_SIZE; offset *= 2) {
+    for (int offset = DIRECT_PHI_GROUP_SIZE / 2; offset > 0; offset >>= 1) {
         SYNC_THREADS;
-        if (tid % (2 * offset) == 0 && tid + offset < DIRECT_PHI_GROUP_SIZE)
+        if (tid < offset)
             tempPhi[tid] += tempPhi[tid + offset];
     }
+    if (tid == 0)
+        phiTotal = tempPhi[0];
+#endif
     if (tid == 0) {
-        mixed phiTotal = tempPhi[0];
         if (includeSelfAndPlasma != 0) {
 #ifdef USE_POSQ_CHARGES
             real q1 = pos1.w;

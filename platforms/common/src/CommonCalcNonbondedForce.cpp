@@ -1031,6 +1031,12 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
         recomputeFixedConstantPHSums();
         uploadTotalChargeBuffer();
 
+        int maxScatterWg = min(deviceIsCpu ? ComputeContext::ThreadBlockSize : 128, cc.getMaxThreadBlockSize());
+        scatterWorkGroupSize = 1;
+        while (scatterWorkGroupSize * 2 <= maxScatterWg)
+            scatterWorkGroupSize *= 2;
+
+        paramsDefines["SCATTER_GROUP_SIZE"] = cc.intToString(scatterWorkGroupSize);
         paramsDefines["DIRECT_PHI_GROUP_SIZE"] = "64";
         paramsDefines["CPH_HAS_COULOMB"] = (hasCoulomb ? "1" : "0");
         paramsDefines["CPH_INCLUDE_DIRECT_SPACE"] = (includeDirectSpace ? "1" : "0");
@@ -1108,7 +1114,7 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
                     scatterAndUpdateTitratableKernel->setArg(6, fixedTotalCharge);
                 else
                     scatterAndUpdateTitratableKernel->setArg(6, (float) fixedTotalCharge);
-                scatterAndUpdateTitratableKernel->execute(ComputeContext::ThreadBlockSize, ComputeContext::ThreadBlockSize);
+                scatterAndUpdateTitratableKernel->execute(scatterWorkGroupSize, scatterWorkGroupSize);
             }
             if (hasOffsets)
                 recomputeParams = true;

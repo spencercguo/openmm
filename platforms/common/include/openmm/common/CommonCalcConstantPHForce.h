@@ -49,8 +49,8 @@ public:
     CommonCalcConstantPHForceKernel(std::string name, const Platform& platform, ComputeContext& cc, const System& system) :
             CalcConstantPHForceKernel(name, platform), cc(cc), pH(7.0), temperature(300.0),
             lambdaMass(5.0), thermostatTau(2.0), calibrationMode(false), checkLambdaBounds(true),
-            hasInitializedKernels(false), numCoords(0), numTitratable(0), numConstraints(0),
-            workGroupSize(ComputeContext::ThreadBlockSize) {
+            hasInitializedKernels(false), useNativeDouble(false), numCoords(0), numTitratable(0),
+            numConstraints(0), numLargeAtomCoords(0), workGroupSize(ComputeContext::ThreadBlockSize) {
     }
     ~CommonCalcConstantPHForceKernel();
     /**
@@ -127,6 +127,7 @@ private:
     class ForceInfo;
     class ReorderListener;
 
+    void ensureDfArraySize(ComputeArray& arr, size_t size, const std::string& name, bool& resized);
     void uploadDfArray(ComputeArray& arr, const std::vector<double>& values);
     void downloadDfArray(ComputeArray& arr, std::vector<double>& out, int count);
     void setDfArg(ComputeKernel kernel, int index, double value);
@@ -139,8 +140,9 @@ private:
     ConstantPHSystemState state;
     std::vector<double> currentCharges;
     double pH, temperature, lambdaMass, thermostatTau;
-    bool calibrationMode, checkLambdaBounds, hasInitializedKernels;
-    int numCoords, numTitratable, numConstraints, workGroupSize;
+    bool calibrationMode, checkLambdaBounds, hasInitializedKernels, useNativeDouble;
+    int numCoords, numTitratable, numConstraints, numLargeAtomCoords, workGroupSize;
+    static const int LargeCoordAtomThreshold = 16;
 
     // Host copies of original particle index tables (used by ReorderListener)
     std::vector<int> coordTermOrigAtoms;
@@ -152,7 +154,7 @@ private:
 
     // GPU arrays: coordinate metadata, DWP, pKa, and phi->dvdlElec reduction
     ComputeArray coordMetaDev, coordBufferMultDev, coordRefPkaDev, dwpParamsDev;
-    ComputeArray coordAtomOffsetDev, coordTermAtomsDev, coordTermChargeDiffDev;
+    ComputeArray coordAtomOffsetDev, coordTermAtomsDev, coordTermChargeDiffDev, largeAtomCoordsDev;
 
     // GPU arrays: 1D & multisite calibration polynomials
     ComputeArray poly1DOffsetDev, poly1DCountDev, poly1DCoeffsDev;
