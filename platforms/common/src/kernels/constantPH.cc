@@ -230,6 +230,30 @@ inline DEVICE cph_df df_from_fixed(mm_ulong rawBits) {
 
 #endif
 
+inline DEVICE cph_df df_reduce_block(cph_df val, LOCAL_ARG cph_df* temp, int localId) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && (defined(USE_DOUBLE_PRECISION) || defined(CPH_USE_NATIVE_DOUBLE)) && (WORK_GROUP_SIZE >= 32)
+    for (int offset = 16; offset > 0; offset >>= 1)
+        val += __shfl_down_sync(0xffffffffu, val, offset);
+    if ((localId & 31) == 0)
+        temp[localId >> 5] = val;
+    SYNC_THREADS;
+    cph_df total = 0.0;
+    if (localId == 0) {
+        for (int w = 0; w < (WORK_GROUP_SIZE >> 5); w++)
+            total += temp[w];
+    }
+    return total;
+#else
+    temp[localId] = val;
+    for (int offset = WORK_GROUP_SIZE / 2; offset > 0; offset >>= 1) {
+        SYNC_THREADS;
+        if (localId < offset)
+            temp[localId] = df_add(temp[localId], temp[localId + offset]);
+    }
+    return (localId == 0) ? temp[0] : df_from_float(0.0f);
+#endif
+}
+
 inline DEVICE cph_df evalMonomial(int varStart, int varEnd,
         GLOBAL const cph_df* RESTRICT lambdas,
         GLOBAL const int* RESTRICT multiPolyVarCoord,
@@ -286,7 +310,8 @@ KERNEL void finalizeConstantPHPostPme(
         GLOBAL cph_df* RESTRICT lambdaEnergiesOut,
         GLOBAL mixed* RESTRICT energyBuffer,
         int numLargeAtomCoords,
-        GLOBAL const int* RESTRICT largeAtomCoords) {
+        GLOBAL const int* RESTRICT largeAtomCoords,
+        GLOBAL const cph_df* RESTRICT poly1DEnergyCoeffs) {
     LOCAL cph_df tempMM[WORK_GROUP_SIZE];
     LOCAL cph_df tempPH[WORK_GROUP_SIZE];
     LOCAL cph_df tempDwp[WORK_GROUP_SIZE];
@@ -302,14 +327,9 @@ KERNEL void finalizeConstantPHPostPme(
                 cph_df phi = df_from_fixed(phiBuffer[coordTermAtoms[idx]]);
                 partial = df_add(partial, df_mul(phi, coordTermChargeDiff[idx]));
             }
-            tempMM[LOCAL_ID] = partial;
-            for (int offset = WORK_GROUP_SIZE / 2; offset > 0; offset >>= 1) {
-                SYNC_THREADS;
-                if (LOCAL_ID < offset)
-                    tempMM[LOCAL_ID] = df_add(tempMM[LOCAL_ID], tempMM[LOCAL_ID + offset]);
-            }
+            cph_df total = df_reduce_block(partial, tempMM, LOCAL_ID);
             if (LOCAL_ID == 0)
-                dvdlElec[k] = tempMM[0];
+                dvdlElec[k] = total;
             SYNC_THREADS;
         }
     }
@@ -375,13 +395,12 @@ KERNEL void finalizeConstantPHPostPme(
         else {
             int cStart = poly1DOffset[k];
             int cCount = poly1DCount[k];
-            for (int j = 0; j < cCount; j++)
+            cph_df ePoly = df_from_float(0.0f);
+            for (int j = 0; j < cCount; j++) {
                 dvdlSingleMM = df_sub(df_mul(dvdlSingleMM, lam), poly1DCoeffs[cStart + j]);
-            cph_df xp = lam;
-            for (int j = cCount - 1, p = 1; j >= 0; j--, p++) {
-                energySingleMM = df_sub(energySingleMM, df_div(df_mul(poly1DCoeffs[cStart + j], xp), df_from_float((float) p)));
-                xp = df_mul(xp, lam);
+                ePoly = df_sub(df_mul(ePoly, lam), poly1DEnergyCoeffs[cStart + j]);
             }
+            energySingleMM = df_mul(ePoly, lam);
         }
         cph_df dMM = df_mul(mDf, dvdlSingleMM);
         cph_df eMM = df_mul(mDf, energySingleMM);
@@ -452,6 +471,37 @@ KERNEL void finalizeConstantPHPostPme(
         sDwp = df_add(sDwp, eDwp);
     }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && (defined(USE_DOUBLE_PRECISION) || defined(CPH_USE_NATIVE_DOUBLE)) && (WORK_GROUP_SIZE >= 32)
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sMM += __shfl_down_sync(0xffffffffu, sMM, offset);
+        sPH += __shfl_down_sync(0xffffffffu, sPH, offset);
+        sDwp += __shfl_down_sync(0xffffffffu, sDwp, offset);
+    }
+    if ((LOCAL_ID & 31) == 0) {
+        int w = LOCAL_ID >> 5;
+        tempMM[w] = sMM;
+        tempPH[w] = sPH;
+        tempDwp[w] = sDwp;
+    }
+    SYNC_THREADS;
+    if (LOCAL_ID == 0) {
+        cph_df totalMM = 0.0;
+        cph_df totalPH = 0.0;
+        cph_df totalDwp = 0.0;
+        for (int w = 0; w < (WORK_GROUP_SIZE >> 5); w++) {
+            totalMM += tempMM[w];
+            totalPH += tempPH[w];
+            totalDwp += tempDwp[w];
+        }
+        lambdaEnergiesOut[0] = totalMM;
+        lambdaEnergiesOut[1] = totalPH;
+        lambdaEnergiesOut[2] = totalDwp;
+        if (addToEnergyBuffer != 0) {
+            cph_df total = totalMM + totalPH + totalDwp;
+            energyBuffer[0] += ((mixed) df_hi(total)) + ((mixed) df_lo(total));
+        }
+    }
+#else
     tempMM[LOCAL_ID] = sMM;
     tempPH[LOCAL_ID] = sPH;
     tempDwp[LOCAL_ID] = sDwp;
@@ -475,6 +525,7 @@ KERNEL void finalizeConstantPHPostPme(
             energyBuffer[0] += ((mixed) df_hi(total)) + ((mixed) df_lo(total));
         }
     }
+#endif
 }
 
 KERNEL void integrateAndConstrainLambda(
@@ -509,19 +560,20 @@ KERNEL void integrateAndConstrainLambda(
         GLOBAL const int4* RESTRICT titratableSiteMeta,
         GLOBAL const cph_df* RESTRICT titratableState0Charge,
         GLOBAL const cph_df* RESTRICT titratableStateBCharges,
-        GLOBAL real* RESTRICT titratableCharges) {
+        GLOBAL real* RESTRICT titratableCharges,
+        cph_df invLambdaMass,
+        GLOBAL const cph_df* RESTRICT coordInvBufferMult) {
     LOCAL cph_df tempEkin[WORK_GROUP_SIZE];
     LOCAL cph_df sharedAlpha;
 
     // 1. Leap-frog velocity & position update
-    cph_df invLambdaMass = df_div(df_from_float(1.0f), lambdaMass);
     for (int i = LOCAL_ID; i < numCoords; i += LOCAL_SIZE) {
         int M = coordBufferMult[i];
         cph_df mDf = df_from_float((float) M);
         cph_df invMass = df_mul(mDf, invLambdaMass);
         cph_df forcePerCopy = dvdlTotal[i];
         if (M > 1) {
-            cph_df invM = df_div(df_from_float(1.0f), mDf);
+            cph_df invM = coordInvBufferMult[i];
             forcePerCopy = df_add(df_mul(df_add(dvdlElec[i], dvdlMM[i]), invM),
                                   df_add(dvdlPH[i], dvdlDwp[i]));
         }
@@ -541,14 +593,8 @@ KERNEL void integrateAndConstrainLambda(
             cph_df v = velocities[i];
             ekinSum = df_add(ekinSum, df_mul(halfMass, df_mul(v, v)));
         }
-        tempEkin[LOCAL_ID] = ekinSum;
-        for (int offset = WORK_GROUP_SIZE / 2; offset > 0; offset >>= 1) {
-            SYNC_THREADS;
-            if (LOCAL_ID < offset)
-                tempEkin[LOCAL_ID] = df_add(tempEkin[LOCAL_ID], tempEkin[LOCAL_ID + offset]);
-        }
+        cph_df ekinTotal = df_reduce_block(ekinSum, tempEkin, LOCAL_ID);
         if (LOCAL_ID == 0) {
-            cph_df ekinTotal = tempEkin[0];
             cph_df zero = df_from_float(0.0f);
             cph_df alpha = df_from_float(1.0f);
             if (df_gt(ekinTotal, zero)) {
@@ -580,14 +626,9 @@ KERNEL void integrateAndConstrainLambda(
                 int base = r * numCoords;
                 for (int k = LOCAL_ID; k < numCoords; k += LOCAL_SIZE)
                     val = df_add(val, df_mul(C[base + k], lambdas[k]));
-                tempEkin[LOCAL_ID] = val;
-                for (int offset = WORK_GROUP_SIZE / 2; offset > 0; offset >>= 1) {
-                    SYNC_THREADS;
-                    if (LOCAL_ID < offset)
-                        tempEkin[LOCAL_ID] = df_add(tempEkin[LOCAL_ID], tempEkin[LOCAL_ID + offset]);
-                }
+                cph_df dotSum = df_reduce_block(val, tempEkin, LOCAL_ID);
                 if (LOCAL_ID == 0)
-                    diff[r] = df_sub(tempEkin[0], C0[r]);
+                    diff[r] = df_sub(dotSum, C0[r]);
                 SYNC_THREADS;
             }
         }

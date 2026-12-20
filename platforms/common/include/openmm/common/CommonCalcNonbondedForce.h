@@ -48,7 +48,7 @@ public:
     CommonCalcNonbondedForceKernel(std::string name, const Platform& platform, ComputeContext& cc, const System& system) : CalcNonbondedForceKernel(name, platform),
             hasInitializedKernel(false), cc(cc), pmeio(NULL), fixedTotalCharge(0.0), fixedEwaldSelfEnergy(0.0), stepsToSort(0),
             scatterWorkGroupSize(ComputeContext::ThreadBlockSize),
-            hasConstantPH(false), includeDirectSpace(false), useDirectPhiBlockBounds(false),
+            hasConstantPH(false), includeDirectSpace(false), useDirectPhiBlockBounds(false), useCudaWarpDirectPhi(false),
             nonbondedDirectComputedThisStep(false), nonbondedReciprocalComputedThisStep(false) {
     }
     ~CommonCalcNonbondedForceKernel();
@@ -205,7 +205,7 @@ private:
     int stepsToSort, scatterWorkGroupSize;
     bool usePmeQueue, deviceIsCpu, useFixedPointChargeSpreading, useCpuPme;
     bool hasCoulomb, hasLJ, doLJPME, usePosqCharges, recomputeParams, hasOffsets;
-    bool hasConstantPH, includeDirectSpace, useDirectPhiBlockBounds, nonbondedDirectComputedThisStep, nonbondedReciprocalComputedThisStep;
+    bool hasConstantPH, includeDirectSpace, useDirectPhiBlockBounds, useCudaWarpDirectPhi, nonbondedDirectComputedThisStep, nonbondedReciprocalComputedThisStep;
     NonbondedMethod nonbondedMethod;
     static const int PmeOrder = 5;
 };

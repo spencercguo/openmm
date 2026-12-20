@@ -153,11 +153,11 @@ private:
     ComputeArray lambdaEnergiesOutDev, boundsErrorDev;
 
     // GPU arrays: coordinate metadata, DWP, pKa, and phi->dvdlElec reduction
-    ComputeArray coordMetaDev, coordBufferMultDev, coordRefPkaDev, dwpParamsDev;
+    ComputeArray coordMetaDev, coordBufferMultDev, coordInvBufferMultDev, coordRefPkaDev, dwpParamsDev;
     ComputeArray coordAtomOffsetDev, coordTermAtomsDev, coordTermChargeDiffDev, largeAtomCoordsDev;
 
     // GPU arrays: 1D & multisite calibration polynomials
-    ComputeArray poly1DOffsetDev, poly1DCountDev, poly1DCoeffsDev;
+    ComputeArray poly1DOffsetDev, poly1DCountDev, poly1DCoeffsDev, poly1DEnergyCoeffsDev;
     ComputeArray multiDvdlTermOffsetDev, multiDvdlTermCountDev, multiDvdlTermCoeffsDev;
     ComputeArray multiDvdlTermVarStartDev, multiDvdlTermVarEndDev;
     ComputeArray multiEnergyTermOffsetDev, multiEnergyTermCountDev, multiEnergyTermCoordKDev;

@@ -1038,6 +1038,9 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
 
         paramsDefines["SCATTER_GROUP_SIZE"] = cc.intToString(scatterWorkGroupSize);
         paramsDefines["DIRECT_PHI_GROUP_SIZE"] = "64";
+        useCudaWarpDirectPhi = (!deviceIsCpu && getPlatform().getName() == "CUDA");
+        if (useCudaWarpDirectPhi)
+            paramsDefines["CPH_USE_CUDA_WARP_PHI"] = "1";
         paramsDefines["CPH_HAS_COULOMB"] = (hasCoulomb ? "1" : "0");
         paramsDefines["CPH_INCLUDE_DIRECT_SPACE"] = (includeDirectSpace ? "1" : "0");
         paramsDefines["CPH_USE_CUTOFF"] = (useCutoff ? "1" : "0");
@@ -1146,7 +1149,23 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
                     computeDirectAndSelfPhiKernel->setArg(4, (float) plasmaFactor);
                 }
                 setPeriodicBoxArgs(cc, computeDirectAndSelfPhiKernel, 16);
-                computeDirectAndSelfPhiKernel->execute((int) titratableOrigAtoms.size() * 64, 64);
+                int numTit = (int) titratableOrigAtoms.size();
+                if (useCudaWarpDirectPhi) {
+                    int maxBlocks = max(1, cc.getNumThreadBlocks());
+                    int blockSize = 32;
+                    if (numTit > maxBlocks * 4)
+                        blockSize = 256;
+                    else if (numTit > maxBlocks * 2)
+                        blockSize = 128;
+                    else if (numTit > maxBlocks)
+                        blockSize = 64;
+                    int maxAllowed = max(32, (cc.getMaxThreadBlockSize() / 32) * 32);
+                    blockSize = min(blockSize, maxAllowed);
+                    computeDirectAndSelfPhiKernel->execute(numTit * 32, blockSize);
+                }
+                else {
+                    computeDirectAndSelfPhiKernel->execute(numTit * 64, 64);
+                }
             }
         });
 

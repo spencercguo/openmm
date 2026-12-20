@@ -171,6 +171,19 @@ KERNEL void scatterAndUpdateTitratableParameters(
 #endif
         sumQ += q;
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && (SCATTER_GROUP_SIZE >= 32)
+    for (int offset = 16; offset > 0; offset >>= 1)
+        sumQ += __shfl_down_sync(0xffffffffu, sumQ, offset);
+    if ((LOCAL_ID & 31) == 0)
+        temp[LOCAL_ID >> 5] = sumQ;
+    SYNC_THREADS;
+    if (LOCAL_ID == 0) {
+        real totalQ = 0;
+        for (int w = 0; w < (SCATTER_GROUP_SIZE >> 5); w++)
+            totalQ += temp[w];
+        totalChargeBuffer[0] = fixedTotalCharge + totalQ;
+    }
+#else
     temp[LOCAL_ID] = sumQ;
     for (int i = SCATTER_GROUP_SIZE / 2; i > 0; i >>= 1) {
         SYNC_THREADS;
@@ -180,6 +193,7 @@ KERNEL void scatterAndUpdateTitratableParameters(
     if (LOCAL_ID == 0)
         totalChargeBuffer[0] = fixedTotalCharge + temp[0];
     SYNC_THREADS;
+#endif
 
 #ifdef HAS_SCALED14
     for (int i = LOCAL_ID; i < numScaled14; i += LOCAL_SIZE) {
@@ -281,13 +295,207 @@ KERNEL void computeConstantPHDirectAndSelfPhi(
         , GLOBAL const real4* RESTRICT blockBoundingBox
 #endif
         ) {
-    LOCAL mixed tempPhi[DIRECT_PHI_GROUP_SIZE];
+#ifdef CPH_USE_CUDA_WARP_PHI
+    const int lane = LOCAL_ID & 31;
+    const int warpId = GLOBAL_ID >> 5;
+    const int numWarps = GLOBAL_SIZE >> 5;
+    for (int t = warpId; t < numTitratable; t += numWarps) {
+        const int atom1 = titratableAtoms[t];
+        const real4 pos1 = posq[atom1];
+        real phiAcc = 0;
+
+#if CPH_HAS_COULOMB && CPH_INCLUDE_DIRECT_SPACE
+        if (includeDirect != 0) {
+            const int exclStart = titExclOffset[t];
+            const int exclEnd = titExclOffset[t + 1];
+            const int2 exclRange = titExclBlockRange[t];
+            const int exclMinBlock = exclRange.x;
+            const int exclMaxBlock = exclRange.y;
+
 #if CPH_USE_BLOCK_BOUNDS
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    LOCAL int warpCounts[DIRECT_PHI_GROUP_SIZE / 32];
-#else
-    LOCAL int scan[DIRECT_PHI_GROUP_SIZE];
+            const int isTriclinic = (periodicBoxVecY.x != (real) 0 || periodicBoxVecZ.x != (real) 0 || periodicBoxVecZ.y != (real) 0) ? 1 : 0;
+            for (int blockBase = 0; blockBase < CPH_NUM_BLOCKS; blockBase += 32) {
+                int b = blockBase + lane;
+                int includeBlock = 0;
+                if (b < CPH_NUM_BLOCKS) {
+                    real4 bc = blockCenter[b];
+                    real4 bs = blockBoundingBox[b];
+                    real3 bd = make_real3(pos1.x - bc.x, pos1.y - bc.y, pos1.z - bc.z);
+#if CPH_USE_PERIODIC
+                    APPLY_PERIODIC_TO_DELTA(bd)
 #endif
+                    real maxDist = (real) CPH_CUTOFF + bc.w;
+                    if (bd.x*bd.x + bd.y*bd.y + bd.z*bd.z < maxDist*maxDist) {
+                        real dx = max((real) 0, fabs(bd.x) - bs.x);
+                        real dy = max((real) 0, fabs(bd.y) - bs.y);
+                        real dz = max((real) 0, fabs(bd.z) - bs.z);
+                        includeBlock = (dx*dx + dy*dy + dz*dz < (real) CPH_CUTOFF_SQUARED) ? 1 : 0;
+                    }
+                    if (isTriclinic && ((real) 0.5f*periodicBoxSize.z - bs.z < (real) CPH_CUTOFF || (real) 0.5f*periodicBoxSize.y - bs.y < (real) CPH_CUTOFF))
+                        includeBlock = 1;
+                }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                unsigned int mask = __ballot_sync(0xffffffffu, includeBlock != 0);
+#else
+                unsigned int mask = __ballot(includeBlock != 0);
+#endif
+                while (mask != 0u) {
+                    int bit = __ffs((int) mask) - 1;
+                    mask &= mask - 1u;
+                    int pb = blockBase + bit;
+                    int j = pb * CPH_TILE_SIZE + lane;
+                    if (j < CPH_NUM_ATOMS && j != atom1) {
+                        bool excluded = false;
+                        if (pb >= exclMinBlock && pb <= exclMaxBlock) {
+                            for (int e = exclStart; e < exclEnd; e++) {
+                                if (titExclPartners[e] == j) {
+                                    excluded = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!excluded) {
+                            real4 pos2 = posq[j];
+#ifdef USE_POSQ_CHARGES
+                            real q2 = pos2.w;
+#else
+                            real q2 = charge[j];
+#endif
+                            if (q2 != (real) 0) {
+                                real3 delta = make_real3(pos2.x - pos1.x, pos2.y - pos1.y, pos2.z - pos1.z);
+#if CPH_USE_PERIODIC
+                                APPLY_PERIODIC_TO_DELTA(delta)
+#endif
+                                real r2 = delta.x*delta.x + delta.y*delta.y + delta.z*delta.z;
+                                if (r2 > (real) 0 && r2 < (real) CPH_CUTOFF_SQUARED) {
+                                    real invR = RSQRT(r2);
+#if CPH_USE_EWALD
+                                    real r = r2 * invR;
+                                    real alphaR = (real) CPH_EWALD_ALPHA * r;
+                                    real expAlphaRSqr = EXP(-alphaR * alphaR);
+#ifdef USE_DOUBLE_PRECISION
+                                    real erfcAlphaR = erfc(alphaR);
+#else
+                                    real erfcT = RECIP(1.0f + 0.3275911f * alphaR);
+                                    real erfcAlphaR = (0.254829592f + (-0.284496736f + (1.421413741f + (-1.453152027f + 1.061405429f * erfcT) * erfcT) * erfcT) * erfcT) * erfcT * expAlphaRSqr;
+#endif
+                                    phiAcc += q2 * erfcAlphaR * invR;
+#else
+                                    phiAcc += q2 * (invR + (real) CPH_REACTION_FIELD_K * r2 - (real) CPH_REACTION_FIELD_C);
+#endif
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+#else
+            for (int j = lane; j < CPH_NUM_ATOMS; j += 32) {
+                if (j != atom1) {
+                    int pb = j / CPH_TILE_SIZE;
+                    bool excluded = false;
+                    if (pb >= exclMinBlock && pb <= exclMaxBlock) {
+                        for (int e = exclStart; e < exclEnd; e++) {
+                            if (titExclPartners[e] == j) {
+                                excluded = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!excluded) {
+                        real4 pos2 = posq[j];
+#ifdef USE_POSQ_CHARGES
+                        real q2 = pos2.w;
+#else
+                        real q2 = charge[j];
+#endif
+                        if (q2 != (real) 0) {
+                            real3 delta = make_real3(pos2.x - pos1.x, pos2.y - pos1.y, pos2.z - pos1.z);
+#if CPH_USE_PERIODIC
+                            APPLY_PERIODIC_TO_DELTA(delta)
+#endif
+                            real r2 = delta.x*delta.x + delta.y*delta.y + delta.z*delta.z;
+#if CPH_USE_CUTOFF
+                            if (r2 > (real) 0 && r2 < (real) CPH_CUTOFF_SQUARED)
+#else
+                            if (r2 > (real) 0)
+#endif
+                            {
+                                real invR = RSQRT(r2);
+#if CPH_USE_EWALD
+                                real r = r2 * invR;
+                                real alphaR = (real) CPH_EWALD_ALPHA * r;
+                                real expAlphaRSqr = EXP(-alphaR * alphaR);
+#ifdef USE_DOUBLE_PRECISION
+                                real erfcAlphaR = erfc(alphaR);
+#else
+                                real erfcT = RECIP(1.0f + 0.3275911f * alphaR);
+                                real erfcAlphaR = (0.254829592f + (-0.284496736f + (1.421413741f + (-1.453152027f + 1.061405429f * erfcT) * erfcT) * erfcT) * erfcT) * erfcT * expAlphaRSqr;
+#endif
+                                phiAcc += q2 * erfcAlphaR * invR;
+#elif CPH_USE_CUTOFF
+                                phiAcc += q2 * (invR + (real) CPH_REACTION_FIELD_K * r2 - (real) CPH_REACTION_FIELD_C);
+#else
+                                phiAcc += q2 * invR;
+#endif
+                            }
+                        }
+                    }
+                }
+            }
+#endif
+
+            const int s14Start = titScaled14Offset[t];
+            const int s14End = titScaled14Offset[t + 1];
+            for (int s = s14Start + lane; s < s14End; s += 32) {
+                int j = titScaled14Partners[s];
+                real4 pos2 = posq[j];
+#ifdef USE_POSQ_CHARGES
+                real q2 = pos2.w;
+#else
+                real q2 = charge[j];
+#endif
+                if (q2 != (real) 0) {
+                    real3 delta = make_real3(pos2.x - pos1.x, pos2.y - pos1.y, pos2.z - pos1.z);
+#ifdef EXCEPTIONS_ARE_PERIODIC
+                    APPLY_PERIODIC_TO_DELTA(delta)
+#endif
+                    real r2 = delta.x*delta.x + delta.y*delta.y + delta.z*delta.z;
+                    if (r2 > (real) 0) {
+                        real invR = RSQRT(r2);
+                        phiAcc += titScaled14Scales[s] * invR * q2;
+                    }
+                }
+            }
+        }
+#endif
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        for (int offset = 16; offset > 0; offset >>= 1)
+            phiAcc += __shfl_down_sync(0xffffffffu, phiAcc, offset);
+#else
+        for (int offset = 16; offset > 0; offset >>= 1)
+            phiAcc += __shfl_down(phiAcc, offset);
+#endif
+        if (lane == 0) {
+            mixed phiTotal = ((mixed) phiAcc) * ((mixed) ONE_4PI_EPS0);
+            if (includeSelfAndPlasma != 0) {
+#ifdef USE_POSQ_CHARGES
+                real q1 = pos1.w;
+#else
+                real q1 = charge[atom1];
+#endif
+                phiTotal += (mixed) (selfCoeff * q1 + totalChargeBuffer[0] * plasmaFactor);
+            }
+            if (phiTotal != (mixed) 0)
+                ATOMIC_ADD(&phiBuffer[atom1], (mm_ulong) ((mm_long) (phiTotal * (mixed) 4294967296.0f)));
+        }
+    }
+#else
+    LOCAL real tempPhi[DIRECT_PHI_GROUP_SIZE];
+#if CPH_USE_BLOCK_BOUNDS
+    LOCAL int scan[DIRECT_PHI_GROUP_SIZE];
     LOCAL int passingBlocks[DIRECT_PHI_GROUP_SIZE];
 #endif
 
@@ -295,7 +503,7 @@ KERNEL void computeConstantPHDirectAndSelfPhi(
     for (int t = GROUP_ID; t < numTitratable; t += NUM_GROUPS) {
     const int atom1 = titratableAtoms[t];
     const real4 pos1 = posq[atom1];
-    mixed phiAcc = 0;
+    real phiAcc = 0;
 
 #if CPH_HAS_COULOMB && CPH_INCLUDE_DIRECT_SPACE
     if (includeDirect != 0) {
@@ -330,16 +538,6 @@ KERNEL void computeConstantPHDirectAndSelfPhi(
                     includeBlock = 1;
             }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-            unsigned int mask = __ballot_sync(0xffffffffu, includeBlock != 0);
-            int warpCount = __popc(mask);
-            int laneOffset = __popc(mask & ((1u << lane) - 1u));
-            if (lane == 0)
-                warpCounts[warpInBlock] = warpCount;
-            SYNC_THREADS;
-            int writeIdx = ((warpInBlock == 0) ? 0 : warpCounts[0]) + laneOffset;
-            int numPass = warpCounts[0] + warpCounts[1];
-#else
             scan[tid] = includeBlock;
             SYNC_THREADS;
             for (int offset = 1; offset < DIRECT_PHI_GROUP_SIZE; offset *= 2) {
@@ -351,7 +549,6 @@ KERNEL void computeConstantPHDirectAndSelfPhi(
             }
             int writeIdx = scan[tid] - 1;
             int numPass = scan[DIRECT_PHI_GROUP_SIZE - 1];
-#endif
             if (numPass > 0) {
                 if (includeBlock != 0)
                     passingBlocks[writeIdx] = b;
@@ -395,9 +592,9 @@ KERNEL void computeConstantPHDirectAndSelfPhi(
                                     real erfcT = RECIP(1.0f + 0.3275911f * alphaR);
                                     real erfcAlphaR = (0.254829592f + (-0.284496736f + (1.421413741f + (-1.453152027f + 1.061405429f * erfcT) * erfcT) * erfcT) * erfcT) * erfcT * expAlphaRSqr;
 #endif
-                                    phiAcc += (mixed) (q2 * ONE_4PI_EPS0 * erfcAlphaR * invR);
+                                    phiAcc += q2 * erfcAlphaR * invR;
 #else
-                                    phiAcc += (mixed) (q2 * ONE_4PI_EPS0 * (invR + (real) CPH_REACTION_FIELD_K * r2 - (real) CPH_REACTION_FIELD_C));
+                                    phiAcc += q2 * (invR + (real) CPH_REACTION_FIELD_K * r2 - (real) CPH_REACTION_FIELD_C);
 #endif
                                 }
                             }
@@ -450,11 +647,11 @@ KERNEL void computeConstantPHDirectAndSelfPhi(
                             real erfcT = RECIP(1.0f + 0.3275911f * alphaR);
                             real erfcAlphaR = (0.254829592f + (-0.284496736f + (1.421413741f + (-1.453152027f + 1.061405429f * erfcT) * erfcT) * erfcT) * erfcT) * erfcT * expAlphaRSqr;
 #endif
-                            phiAcc += (mixed) (q2 * ONE_4PI_EPS0 * erfcAlphaR * invR);
+                            phiAcc += q2 * erfcAlphaR * invR;
 #elif CPH_USE_CUTOFF
-                            phiAcc += (mixed) (q2 * ONE_4PI_EPS0 * (invR + (real) CPH_REACTION_FIELD_K * r2 - (real) CPH_REACTION_FIELD_C));
+                            phiAcc += q2 * (invR + (real) CPH_REACTION_FIELD_K * r2 - (real) CPH_REACTION_FIELD_C);
 #else
-                            phiAcc += (mixed) (q2 * ONE_4PI_EPS0 * invR);
+                            phiAcc += q2 * invR;
 #endif
                         }
                     }
@@ -481,33 +678,21 @@ KERNEL void computeConstantPHDirectAndSelfPhi(
                 real r2 = delta.x*delta.x + delta.y*delta.y + delta.z*delta.z;
                 if (r2 > (real) 0) {
                     real invR = RSQRT(r2);
-                    phiAcc += (mixed) (ONE_4PI_EPS0 * titScaled14Scales[s] * invR * q2);
+                    phiAcc += titScaled14Scales[s] * invR * q2;
                 }
             }
         }
     }
 #endif
 
-    mixed phiTotal = 0;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    for (int offset = 16; offset > 0; offset >>= 1)
-        phiAcc += __shfl_down_sync(0xffffffffu, phiAcc, offset);
-    if ((tid & 31) == 0)
-        tempPhi[tid >> 5] = phiAcc;
-    SYNC_THREADS;
-    if (tid == 0)
-        phiTotal = tempPhi[0] + tempPhi[1];
-#else
     tempPhi[tid] = phiAcc;
     for (int offset = DIRECT_PHI_GROUP_SIZE / 2; offset > 0; offset >>= 1) {
         SYNC_THREADS;
         if (tid < offset)
             tempPhi[tid] += tempPhi[tid + offset];
     }
-    if (tid == 0)
-        phiTotal = tempPhi[0];
-#endif
     if (tid == 0) {
+        mixed phiTotal = ((mixed) tempPhi[0]) * ((mixed) ONE_4PI_EPS0);
         if (includeSelfAndPlasma != 0) {
 #ifdef USE_POSQ_CHARGES
             real q1 = pos1.w;
@@ -521,5 +706,6 @@ KERNEL void computeConstantPHDirectAndSelfPhi(
     }
     SYNC_THREADS;
     }
+#endif
 }
 #endif

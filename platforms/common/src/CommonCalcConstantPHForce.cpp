@@ -325,6 +325,7 @@ void CommonCalcConstantPHForceKernel::rebuildParameterBuffers(bool allocateBuffe
     // 1. Coordinate metadata, DWP, pKa, and phi->dvdlElec reduction tables
     vector<mm_int4> coordMetaVec(max(1, numCoords), mm_int4(0, 1, 0, 0));
     vector<int> coordBufferMultVec(max(1, numCoords), 1);
+    vector<double> coordInvBufferMultVec(max(1, numCoords), 1.0);
     vector<double> coordRefPkaVec(max(1, numCoords), 0.0);
     vector<double> dwpParamsVec(max(1, 10 * numCoords), 0.0);
     vector<int> coordAtomOffsetVec(max(1, numCoords + 1), 0);
@@ -341,6 +342,7 @@ void CommonCalcConstantPHForceKernel::rebuildParameterBuffers(bool allocateBuffe
         const auto& c = state.coords[k];
         coordMetaVec[k] = mm_int4(c.firstCoordOfSite, c.numStatesInSite, c.stateIndexInSite, c.isBuffer ? 1 : 0);
         coordBufferMultVec[k] = c.bufferMultiplier;
+        coordInvBufferMultVec[k] = (c.bufferMultiplier > 0) ? (1.0 / static_cast<double>(c.bufferMultiplier)) : 0.0;
         coordRefPkaVec[k] = c.refPka;
         for (int j = 0; j < 10; j++)
             dwpParamsVec[10 * k + j] = c.dwpParams[j];
@@ -371,6 +373,7 @@ void CommonCalcConstantPHForceKernel::rebuildParameterBuffers(bool allocateBuffe
 
     ensureArraySize<mm_int4>(cc, coordMetaDev, coordMetaVec.size(), "cphCoordMeta", resized);
     ensureArraySize<int>(cc, coordBufferMultDev, coordBufferMultVec.size(), "cphCoordBufferMult", resized);
+    ensureDfArraySize(coordInvBufferMultDev, coordInvBufferMultVec.size(), "cphCoordInvBufferMult", resized);
     ensureDfArraySize(coordRefPkaDev, coordRefPkaVec.size(), "cphCoordRefPka", resized);
     ensureDfArraySize(dwpParamsDev, dwpParamsVec.size(), "cphDwpParams", resized);
     ensureArraySize<int>(cc, coordAtomOffsetDev, coordAtomOffsetVec.size(), "cphCoordAtomOffset", resized);
@@ -380,6 +383,7 @@ void CommonCalcConstantPHForceKernel::rebuildParameterBuffers(bool allocateBuffe
 
     coordMetaDev.upload(coordMetaVec);
     coordBufferMultDev.upload(coordBufferMultVec);
+    uploadDfArray(coordInvBufferMultDev, coordInvBufferMultVec);
     uploadDfArray(coordRefPkaDev, coordRefPkaVec);
     uploadDfArray(dwpParamsDev, dwpParamsVec);
     coordAtomOffsetDev.upload(coordAtomOffsetVec);
@@ -391,6 +395,7 @@ void CommonCalcConstantPHForceKernel::rebuildParameterBuffers(bool allocateBuffe
     vector<int> poly1DOffsetVec(max(1, numCoords), 0);
     vector<int> poly1DCountVec(max(1, numCoords), 0);
     vector<double> poly1DCoeffsVec;
+    vector<double> poly1DEnergyCoeffsVec;
 
     vector<int> multiDvdlTermOffsetVec(max(1, numCoords), 0);
     vector<int> multiDvdlTermCountVec(max(1, numCoords), 0);
@@ -494,14 +499,18 @@ void CommonCalcConstantPHForceKernel::rebuildParameterBuffers(bool allocateBuffe
         }
         else {
             poly1DOffsetVec[k] = static_cast<int>(poly1DCoeffsVec.size());
-            poly1DCountVec[k] = static_cast<int>(c.dvdlCoeffs.size());
+            int cCount = static_cast<int>(c.dvdlCoeffs.size());
+            poly1DCountVec[k] = cCount;
             poly1DCoeffsVec.insert(poly1DCoeffsVec.end(), c.dvdlCoeffs.begin(), c.dvdlCoeffs.end());
+            for (int j = 0; j < cCount; j++)
+                poly1DEnergyCoeffsVec.push_back(c.dvdlCoeffs[j] / static_cast<double>(cCount - j));
         }
     }
 
     ensureArraySize<int>(cc, poly1DOffsetDev, poly1DOffsetVec.size(), "cphPoly1DOffset", resized);
     ensureArraySize<int>(cc, poly1DCountDev, poly1DCountVec.size(), "cphPoly1DCount", resized);
     ensureDfArraySize(poly1DCoeffsDev, poly1DCoeffsVec.size(), "cphPoly1DCoeffs", resized);
+    ensureDfArraySize(poly1DEnergyCoeffsDev, poly1DEnergyCoeffsVec.size(), "cphPoly1DEnergyCoeffs", resized);
     ensureArraySize<int>(cc, multiDvdlTermOffsetDev, multiDvdlTermOffsetVec.size(), "cphMultiDvdlOffset", resized);
     ensureArraySize<int>(cc, multiDvdlTermCountDev, multiDvdlTermCountVec.size(), "cphMultiDvdlCount", resized);
     ensureDfArraySize(multiDvdlTermCoeffsDev, multiDvdlTermCoeffsVec.size(), "cphMultiDvdlCoeffs", resized);
@@ -520,6 +529,7 @@ void CommonCalcConstantPHForceKernel::rebuildParameterBuffers(bool allocateBuffe
     poly1DOffsetDev.upload(poly1DOffsetVec);
     poly1DCountDev.upload(poly1DCountVec);
     uploadDfArray(poly1DCoeffsDev, poly1DCoeffsVec);
+    uploadDfArray(poly1DEnergyCoeffsDev, poly1DEnergyCoeffsVec);
     multiDvdlTermOffsetDev.upload(multiDvdlTermOffsetVec);
     multiDvdlTermCountDev.upload(multiDvdlTermCountVec);
     uploadDfArray(multiDvdlTermCoeffsDev, multiDvdlTermCoeffsVec);
@@ -627,11 +637,13 @@ void CommonCalcConstantPHForceKernel::rebuildParameterBuffers(bool allocateBuffe
         finalizePostPmeKernel->setArg(33, multiPolyVarExpDev);
         finalizePostPmeKernel->setArg(40, numLargeAtomCoords);
         finalizePostPmeKernel->setArg(41, largeAtomCoordsDev);
+        finalizePostPmeKernel->setArg(42, poly1DEnergyCoeffsDev);
 
         postStepKernel->setArg(13, coordBufferMultDev);
         postStepKernel->setArg(28, titratableSiteMetaDev);
         postStepKernel->setArg(29, titratableState0ChargeDev);
         postStepKernel->setArg(30, titratableStateBChargesDev);
+        postStepKernel->setArg(33, coordInvBufferMultDev);
         hasInitializedKernels = true;
     }
 }
@@ -683,6 +695,7 @@ void CommonCalcConstantPHForceKernel::ensureKernelArgsBound() {
     finalizePostPmeKernel->addArg(cc.getEnergyBuffer());
     finalizePostPmeKernel->addArg(numLargeAtomCoords);
     finalizePostPmeKernel->addArg(largeAtomCoordsDev);
+    finalizePostPmeKernel->addArg(poly1DEnergyCoeffsDev);
 
     postStepKernel->addArg(numCoords);
     postStepKernel->addArg(numConstraints);
@@ -716,6 +729,8 @@ void CommonCalcConstantPHForceKernel::ensureKernelArgsBound() {
     postStepKernel->addArg(titratableState0ChargeDev);
     postStepKernel->addArg(titratableStateBChargesDev);
     postStepKernel->addArg(titratableChargesDev);
+    postStepKernel->addArg();
+    postStepKernel->addArg(coordInvBufferMultDev);
 }
 
 double CommonCalcConstantPHForceKernel::execute(ContextImpl& context, bool includeForces, bool includeEnergy) {
@@ -785,6 +800,7 @@ void CommonCalcConstantPHForceKernel::postStepUpdate(ContextImpl& context) {
     setDfArg(postStepKernel, 10, invNf);
     setDfArg(postStepKernel, 11, r1);
     setDfArg(postStepKernel, 12, sumR2);
+    setDfArg(postStepKernel, 32, 1.0 / lambdaMass);
     postStepKernel->execute(workGroupSize, workGroupSize);
 
     // Scatter updated titratable charges directly into NonbondedForce on GPU
