@@ -49,6 +49,7 @@ public:
             hasInitializedKernel(false), cc(cc), pmeio(NULL), fixedTotalCharge(0.0), fixedEwaldSelfEnergy(0.0), stepsToSort(0),
             scatterWorkGroupSize(ComputeContext::ThreadBlockSize),
             hasConstantPH(false), includeDirectSpace(false), useDirectPhiBlockBounds(false), useCudaWarpDirectPhi(false),
+            cudaDirectPhiWarpsPerAtomShift(0), cudaDirectPhiBlockSize(128),
             nonbondedDirectComputedThisStep(false), nonbondedReciprocalComputedThisStep(false) {
     }
     ~CommonCalcNonbondedForceKernel();
@@ -202,6 +203,7 @@ private:
     int gridSizeX, gridSizeY, gridSizeZ;
     int dispersionGridSizeX, dispersionGridSizeY, dispersionGridSizeZ;
     int stepsToSort, scatterWorkGroupSize;
+    int cudaDirectPhiWarpsPerAtomShift, cudaDirectPhiBlockSize;
     bool usePmeQueue, deviceIsCpu, useFixedPointChargeSpreading, useCpuPme;
     bool hasCoulomb, hasLJ, doLJPME, usePosqCharges, recomputeParams, hasOffsets;
     bool hasConstantPH, includeDirectSpace, useDirectPhiBlockBounds, useCudaWarpDirectPhi, nonbondedDirectComputedThisStep, nonbondedReciprocalComputedThisStep;

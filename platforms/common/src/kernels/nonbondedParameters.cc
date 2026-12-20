@@ -296,10 +296,18 @@ KERNEL void computeConstantPHDirectAndSelfPhi(
 #endif
         ) {
 #ifdef CPH_USE_CUDA_WARP_PHI
+#ifndef CPH_WARPS_PER_ATOM_SHIFT
+#define CPH_WARPS_PER_ATOM_SHIFT 0
+#endif
+#define CPH_WARPS_PER_ATOM (1 << CPH_WARPS_PER_ATOM_SHIFT)
+#define CPH_WARPS_PER_ATOM_MASK (CPH_WARPS_PER_ATOM - 1)
     const int lane = LOCAL_ID & 31;
     const int warpId = GLOBAL_ID >> 5;
     const int numWarps = GLOBAL_SIZE >> 5;
-    for (int t = warpId; t < numTitratable; t += numWarps) {
+    const int totalLogicalWarps = numTitratable << CPH_WARPS_PER_ATOM_SHIFT;
+    for (int lw = warpId; lw < totalLogicalWarps; lw += numWarps) {
+        const int t = lw >> CPH_WARPS_PER_ATOM_SHIFT;
+        const int subWarp = lw & CPH_WARPS_PER_ATOM_MASK;
         const int atom1 = titratableAtoms[t];
         const real4 pos1 = posq[atom1];
         real phiAcc = 0;
@@ -314,7 +322,7 @@ KERNEL void computeConstantPHDirectAndSelfPhi(
 
 #if CPH_USE_BLOCK_BOUNDS
             const int isTriclinic = (periodicBoxVecY.x != (real) 0 || periodicBoxVecZ.x != (real) 0 || periodicBoxVecZ.y != (real) 0) ? 1 : 0;
-            for (int blockBase = 0; blockBase < CPH_NUM_BLOCKS; blockBase += 32) {
+            for (int blockBase = (subWarp << 5); blockBase < CPH_NUM_BLOCKS; blockBase += (CPH_WARPS_PER_ATOM << 5)) {
                 int b = blockBase + lane;
                 int includeBlock = 0;
                 if (b < CPH_NUM_BLOCKS) {
@@ -391,7 +399,7 @@ KERNEL void computeConstantPHDirectAndSelfPhi(
                 }
             }
 #else
-            for (int j = lane; j < CPH_NUM_ATOMS; j += 32) {
+            for (int j = (subWarp << 5) + lane; j < CPH_NUM_ATOMS; j += (CPH_WARPS_PER_ATOM << 5)) {
                 if (j != atom1) {
                     int pb = j / CPH_TILE_SIZE;
                     bool excluded = false;
@@ -446,25 +454,27 @@ KERNEL void computeConstantPHDirectAndSelfPhi(
             }
 #endif
 
-            const int s14Start = titScaled14Offset[t];
-            const int s14End = titScaled14Offset[t + 1];
-            for (int s = s14Start + lane; s < s14End; s += 32) {
-                int j = titScaled14Partners[s];
-                real4 pos2 = posq[j];
+            if (subWarp == 0) {
+                const int s14Start = titScaled14Offset[t];
+                const int s14End = titScaled14Offset[t + 1];
+                for (int s = s14Start + lane; s < s14End; s += 32) {
+                    int j = titScaled14Partners[s];
+                    real4 pos2 = posq[j];
 #ifdef USE_POSQ_CHARGES
-                real q2 = pos2.w;
+                    real q2 = pos2.w;
 #else
-                real q2 = charge[j];
+                    real q2 = charge[j];
 #endif
-                if (q2 != (real) 0) {
-                    real3 delta = make_real3(pos2.x - pos1.x, pos2.y - pos1.y, pos2.z - pos1.z);
+                    if (q2 != (real) 0) {
+                        real3 delta = make_real3(pos2.x - pos1.x, pos2.y - pos1.y, pos2.z - pos1.z);
 #ifdef EXCEPTIONS_ARE_PERIODIC
-                    APPLY_PERIODIC_TO_DELTA(delta)
+                        APPLY_PERIODIC_TO_DELTA(delta)
 #endif
-                    real r2 = delta.x*delta.x + delta.y*delta.y + delta.z*delta.z;
-                    if (r2 > (real) 0) {
-                        real invR = RSQRT(r2);
-                        phiAcc += titScaled14Scales[s] * invR * q2;
+                        real r2 = delta.x*delta.x + delta.y*delta.y + delta.z*delta.z;
+                        if (r2 > (real) 0) {
+                            real invR = RSQRT(r2);
+                            phiAcc += titScaled14Scales[s] * invR * q2;
+                        }
                     }
                 }
             }
@@ -480,7 +490,7 @@ KERNEL void computeConstantPHDirectAndSelfPhi(
 #endif
         if (lane == 0) {
             mixed phiTotal = ((mixed) phiAcc) * ((mixed) ONE_4PI_EPS0);
-            if (includeSelfAndPlasma != 0) {
+            if (includeSelfAndPlasma != 0 && subWarp == 0) {
 #ifdef USE_POSQ_CHARGES
                 real q1 = pos1.w;
 #else

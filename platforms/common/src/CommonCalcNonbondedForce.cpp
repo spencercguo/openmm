@@ -1025,8 +1025,20 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
         paramsDefines["SCATTER_GROUP_SIZE"] = cc.intToString(scatterWorkGroupSize);
         paramsDefines["DIRECT_PHI_GROUP_SIZE"] = "64";
         useCudaWarpDirectPhi = (!deviceIsCpu && getPlatform().getName() == "CUDA");
-        if (useCudaWarpDirectPhi)
+        if (useCudaWarpDirectPhi) {
             paramsDefines["CPH_USE_CUDA_WARP_PHI"] = "1";
+            int numTit = max(1, (int) titratableOrigAtoms.size());
+            int maxBlocks = max(1, cc.getNumThreadBlocks());
+            int targetWarps = max(512, maxBlocks * 3);
+            int numWorkChunks = useDirectPhiBlockBounds ? max(1, (cc.getNumAtomBlocks() + 31) / 32) : max(1, (numParticles + 31) / 32);
+            cudaDirectPhiWarpsPerAtomShift = 0;
+            int warpsPerAtom = 1;
+            while (cudaDirectPhiWarpsPerAtomShift < 3 && numTit * (warpsPerAtom * 2) <= targetWarps && (warpsPerAtom * 2) <= numWorkChunks) {
+                warpsPerAtom *= 2;
+                cudaDirectPhiWarpsPerAtomShift++;
+            }
+            paramsDefines["CPH_WARPS_PER_ATOM_SHIFT"] = cc.intToString(cudaDirectPhiWarpsPerAtomShift);
+        }
         paramsDefines["CPH_HAS_COULOMB"] = (hasCoulomb ? "1" : "0");
         paramsDefines["CPH_INCLUDE_DIRECT_SPACE"] = (includeDirectSpace ? "1" : "0");
         paramsDefines["CPH_USE_CUTOFF"] = (useCutoff ? "1" : "0");
@@ -1061,6 +1073,19 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
     if (hasConstantPH) {
         scatterAndUpdateTitratableKernel = program->createKernel("scatterAndUpdateTitratableParameters");
         computeDirectAndSelfPhiKernel = program->createKernel("computeConstantPHDirectAndSelfPhi");
+        if (useCudaWarpDirectPhi) {
+            int totalWarps = max(1, (int) titratableOrigAtoms.size()) << cudaDirectPhiWarpsPerAtomShift;
+            int maxBlocks = max(1, cc.getNumThreadBlocks());
+            int blockSize = 32;
+            if (totalWarps > maxBlocks * 4)
+                blockSize = 256;
+            else if (totalWarps >= maxBlocks * 2)
+                blockSize = 128;
+            else if (totalWarps >= max(1, maxBlocks / 2))
+                blockSize = 64;
+            int maxAllowed = max(32, (min(cc.getMaxThreadBlockSize(), computeDirectAndSelfPhiKernel->getMaxBlockSize()) / 32) * 32);
+            cudaDirectPhiBlockSize = min(blockSize, maxAllowed);
+        }
         if (paramsDefines.count("INCLUDE_EWALD") > 0)
             addConstantPHEwaldEnergyKernel = program->createKernel("addConstantPHEwaldEnergy");
 
@@ -1137,17 +1162,8 @@ void CommonCalcNonbondedForceKernel::commonInitialize(const System& system, cons
                 setPeriodicBoxArgs(cc, computeDirectAndSelfPhiKernel, 16);
                 int numTit = (int) titratableOrigAtoms.size();
                 if (useCudaWarpDirectPhi) {
-                    int maxBlocks = max(1, cc.getNumThreadBlocks());
-                    int blockSize = 32;
-                    if (numTit > maxBlocks * 4)
-                        blockSize = 256;
-                    else if (numTit > maxBlocks * 2)
-                        blockSize = 128;
-                    else if (numTit > maxBlocks)
-                        blockSize = 64;
-                    int maxAllowed = max(32, (cc.getMaxThreadBlockSize() / 32) * 32);
-                    blockSize = min(blockSize, maxAllowed);
-                    computeDirectAndSelfPhiKernel->execute(numTit * 32, blockSize);
+                    int totalWarps = numTit << cudaDirectPhiWarpsPerAtomShift;
+                    computeDirectAndSelfPhiKernel->execute(totalWarps * 32, cudaDirectPhiBlockSize);
                 }
                 else {
                     computeDirectAndSelfPhiKernel->execute(numTit * 64, 64);
