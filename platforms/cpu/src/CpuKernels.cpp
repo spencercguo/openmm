@@ -254,21 +254,27 @@ void CpuCalcForcesAndEnergyKernel::beginComputation(ContextImpl& context, bool i
                 }
             }
         }
+        Vec3* boxVectors = extractBoxVectors(context);
         if (!needRecompute && moved.size() > 0) {
             // Some particles have moved further than half the padding distance.  Look for pairs
             // that are missing from the neighbor list.
 
             int numMoved = moved.size();
-            double cutoff2 = data.cutoff*data.cutoff;
-            double paddedCutoff2 = data.paddedCutoff*data.paddedCutoff;
+            double delta[5];
             for (int i = 1; i < numMoved && !needRecompute; i++)
                 for (int j = 0; j < i; j++) {
-                    Vec3 delta = posData[moved[i]]-posData[moved[j]];
-                    if (delta.dot(delta) < cutoff2) {
+                    if (data.isPeriodic)
+                        ReferenceForce::getDeltaRPeriodic(posData[moved[i]], posData[moved[j]], boxVectors, delta);
+                    else
+                        ReferenceForce::getDeltaR(posData[moved[i]], posData[moved[j]], delta);
+                    if (delta[ReferenceForce::RIndex] < data.cutoff) {
                         // These particles should interact.  See if they are in the neighbor list.
                         
-                        Vec3 oldDelta = lastPositions[moved[i]]-lastPositions[moved[j]];
-                        if (oldDelta.dot(oldDelta) > paddedCutoff2) {
+                        if (data.isPeriodic)
+                            ReferenceForce::getDeltaRPeriodic(lastPositions[moved[i]], lastPositions[moved[j]], boxVectors, delta);
+                        else
+                            ReferenceForce::getDeltaR(lastPositions[moved[i]], lastPositions[moved[j]], delta);
+                        if (delta[ReferenceForce::RIndex] > data.paddedCutoff) {
                             needRecompute = true;
                             break;
                         }
@@ -276,7 +282,7 @@ void CpuCalcForcesAndEnergyKernel::beginComputation(ContextImpl& context, bool i
                 }
         }
         if (needRecompute) {
-            data.neighborList->computeNeighborList(numParticles, data.posq, data.exclusions, extractBoxVectors(context), data.isPeriodic, data.paddedCutoff, data.threads);
+            data.neighborList->computeNeighborList(numParticles, data.posq, data.exclusions, boxVectors, data.isPeriodic, data.paddedCutoff, data.threads);
             lastPositions = posData;
         }
     }
@@ -539,7 +545,7 @@ void CpuCalcNonbondedForceKernel::initialize(const System& system, const Nonbond
         exceptionsWithOffsets.insert(exception);
     }
     numParticles = force.getNumParticles();
-    exclusions.resize(numParticles);
+    vector<set<int> > exclusions(numParticles);
     vector<int> nb14s;
     for (int i = 0; i < force.getNumExceptions(); i++) {
         int particle1, particle2;
@@ -787,7 +793,7 @@ double CpuCalcNonbondedForceKernel::execute(ContextImpl& context, bool includeFo
     }
     double nonbondedEnergy = 0;
     if (includeDirect)
-        nonbonded->calculateDirectIxn(numParticles, &posq[0], posData, particleParams, C6params, exclusions, data.threadForce, includeEnergy ? &nonbondedEnergy : NULL, data.threads, electrostaticPotentialPtr);
+        nonbonded->calculateDirectIxn(numParticles, &posq[0], posData, particleParams, C6params, data.exclusions, data.threadForce, includeEnergy ? &nonbondedEnergy : NULL, data.threads, electrostaticPotentialPtr);
     if (includeReciprocal) {
         if (useOptimizedPme) {
             PmeIO io(&posq[0], &data.threadForce[0][0], numParticles,
@@ -803,7 +809,7 @@ double CpuCalcNonbondedForceKernel::execute(ContextImpl& context, bool includeFo
             }
         }
         else
-            nonbonded->calculateReciprocalIxn(numParticles, &posq[0], posData, particleParams, C6params, exclusions, forceData, includeEnergy ? &nonbondedEnergy : NULL, electrostaticPotentialPtr);
+            nonbonded->calculateReciprocalIxn(numParticles, &posq[0], posData, particleParams, C6params, data.exclusions, forceData, includeEnergy ? &nonbondedEnergy : NULL, electrostaticPotentialPtr);
         if (ewald || pme || ljpme) {
             // Add the correction for the neutralizing plasma.
 
@@ -866,12 +872,16 @@ void CpuCalcNonbondedForceKernel::copyParametersToContext(ContextImpl& context, 
         int particle1, particle2;
         double chargeProd, sigma, epsilon;
         force.getExceptionParameters(i, particle1, particle2, chargeProd, sigma, epsilon);
-        if (nb14Index.find(i) == nb14Index.end()) {
+        auto index = nb14Index.find(i);
+        if (index == nb14Index.end()) {
             if (chargeProd != 0.0 || epsilon != 0.0 || exceptionsWithOffsets.find(i) != exceptionsWithOffsets.end())
                 throw OpenMMException("updateParametersInContext: The set of non-excluded exceptions has changed");
         }
-        else
+        else {
+            if (particle1 != bonded14IndexArray[index->second][0] || particle2 != bonded14IndexArray[index->second][1])
+                throw OpenMMException("updateParametersInContext: The set of non-excluded exceptions has changed");
             nb14s.push_back(i);
+        }
     }
     if (nb14s.size() != num14)
         throw OpenMMException("updateParametersInContext: The number of non-excluded exceptions has changed");
@@ -883,8 +893,6 @@ void CpuCalcNonbondedForceKernel::copyParametersToContext(ContextImpl& context, 
     for (int i = 0; i < num14; ++i) {
         int particle1, particle2;
         force.getExceptionParameters(nb14s[i], particle1, particle2, baseExceptionParams[i][0], baseExceptionParams[i][1], baseExceptionParams[i][2]);
-        bonded14IndexArray[i][0] = particle1;
-        bonded14IndexArray[i][1] = particle2;
     }
     particleParamOffsets.clear();
     exceptionParamOffsets.clear();
@@ -1039,7 +1047,7 @@ void CpuCalcConstantPotentialForceKernel::initialize(const System& system, const
     }
 
     // Get "1-4" exceptions (those that don't zero the charge product).
-    exclusions.resize(numParticles);
+    vector<set<int> > exclusions(numParticles);
     vector<int> nb14s;
     for (int i = 0; i < force.getNumExceptions(); i++) {
         int particle1, particle2;
@@ -1137,7 +1145,7 @@ void CpuCalcConstantPotentialForceKernel::initialize(const System& system, const
     constantPotential = createCpuConstantPotentialForceVec();
     float externalFieldArray[3] = { (float) externalField[0], (float) externalField[1], (float) externalField[2] };
     constantPotential->initialize(numParticles, numElectrodeParticles, chargePosqIndex, (float) nonbondedCutoff, (float) ewaldAlpha, (float) cgErrorTol,
-        gridSize, exceptionsArePeriodic, useChargeConstraint, *data.neighborList, solver, exclusions, sysToElec, elecToSys, sysElec, elecElec, electrodeParams, (float) chargeTarget, externalFieldArray);
+        gridSize, exceptionsArePeriodic, useChargeConstraint, *data.neighborList, solver, data.exclusions, sysToElec, elecToSys, sysElec, elecElec, electrodeParams, (float) chargeTarget, externalFieldArray);
 }
 
 double CpuCalcConstantPotentialForceKernel::execute(ContextImpl& context, bool includeForces, bool includeEnergy) {
@@ -1188,12 +1196,16 @@ void CpuCalcConstantPotentialForceKernel::copyParametersToContext(ContextImpl& c
         int particle1, particle2;
         double chargeProd;
         force.getExceptionParameters(i, particle1, particle2, chargeProd);
-        if (nb14Index.find(i) == nb14Index.end()) {
+        auto index = nb14Index.find(i);
+        if (index == nb14Index.end()) {
             if (chargeProd != 0.0) {
                 throw OpenMMException("updateParametersInContext: The set of non-excluded exceptions has changed");
             }
         }
         else {
+            if (particle1 != bonded14IndexArray[index->second][0] || particle2 != bonded14IndexArray[index->second][1]) {
+                throw OpenMMException("updateParametersInContext: The set of non-excluded exceptions has changed");
+            }
             nb14s.push_back(i);
         }
     }
@@ -1205,8 +1217,6 @@ void CpuCalcConstantPotentialForceKernel::copyParametersToContext(ContextImpl& c
     for (int i = 0; i < num14; i++) {
         int particle1, particle2;
         force.getExceptionParameters(nb14s[i], particle1, particle2, bonded14ParamArray[i][0]);
-        bonded14IndexArray[i][0] = particle1;
-        bonded14IndexArray[i][1] = particle2;
     }
 
     // Get electrode parameters.
@@ -1315,7 +1325,7 @@ void CpuCalcCustomNonbondedForceKernel::initialize(const System& system, const C
     // Record the exclusions.
 
     numParticles = force.getNumParticles();
-    exclusions.resize(numParticles);
+    vector<set<int> > exclusions(numParticles);
     for (int i = 0; i < force.getNumExclusions(); i++) {
         int particle1, particle2;
         force.getExclusionParticles(i, particle1, particle2);
@@ -1431,7 +1441,7 @@ void CpuCalcCustomNonbondedForceKernel::createInteraction(const CustomNonbondedF
     // Create the object that computes the interaction.
 
     nonbonded = createCpuCustomNonbondedForce(data.threads, *data.neighborList);
-    nonbonded->initialize(energyExpression, forceExpression, parameterNames, exclusions, energyParamDerivExpressions,
+    nonbonded->initialize(energyExpression, forceExpression, parameterNames, data.exclusions, energyParamDerivExpressions,
             computedValueNames, computedValueExpressions);
     if (interactionGroups.size() > 0)
         nonbonded->setInteractionGroups(interactionGroups);

@@ -592,6 +592,9 @@ void CommonConstantPotentialCGSolver::solveImpl(CommonCalcConstantPotentialForce
         // Periodically recompute the gradient vector instead of updating it to
         // reduce the accumulation of roundoff error.
         if (iter != 0 && iter % 32 == 0) {
+            // electrodeCharges still holds the step vector from the matrix-vector
+            // product; the gradient must be evaluated at the current charges.
+            q.copyTo(kernel.electrodeCharges);
             kernel.mustUpdateElectrodeCharges = true;
             kernel.doDerivatives();
             kernel.chargeDerivatives.copyTo(grad);
@@ -706,7 +709,7 @@ void CommonConstantPotentialCGSolver::ensureValid(CommonCalcConstantPotentialFor
         kernel.pmeShouldSort = true;
         kernel.pmeExecute(false, false, true);
         kernel.pmeShouldSort = true;
-        vector<long> derivatives(numElectrodeParticles);
+        vector<int64_t> derivatives(numElectrodeParticles);
         kernel.chargeDerivativesFixed.download(derivatives);
         double pmeTerm = derivatives[0] / (double) 0x100000000;
 
@@ -1067,6 +1070,9 @@ void CommonCalcConstantPotentialForceKernel::copyParametersToContext(ContextImpl
             }
         }
         else {
+            if (make_pair(particle1, particle2) != exclusions[i]) {
+                throw OpenMMException("updateParametersInContext: The set of non-excluded exceptions has changed");
+            }
             checkExceptions.push_back(i);
         }
     }
