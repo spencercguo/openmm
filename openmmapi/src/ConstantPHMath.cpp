@@ -122,7 +122,7 @@ void invertSymmetricPositiveMatrix(int n, const std::vector<double>& A, std::vec
 } // namespace
 
 std::array<double, 10> initLambdaDwp(double barrier) {
-    // Match GROMACS single-precision (real = float) iterative solver in constant_ph.cpp:156-365
+    // Single-precision iterative solver matching Aho et al. (2022) double-well calibration
     auto dwpPotentialFloat = [](float x, float s, float f, float st, float m,
                                 float a, float b, float k, float d) -> float {
         const float term1 = (x - 1.0f - b) / a;

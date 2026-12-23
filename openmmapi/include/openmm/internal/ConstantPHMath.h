@@ -108,7 +108,7 @@ namespace ConstantPHMath {
 
 /**
  * Compute the 10 double-well + erf wall parameters [s, f, e1, e10, st, m, a, b, k, d]
- * for a given barrier height (in kJ/mol), matching gromacs-constantph init_lambda_dwp.
+ * for a given barrier height (in kJ/mol).
  */
 OPENMM_EXPORT std::array<double, 10> initLambdaDwp(double barrier);
 
@@ -135,15 +135,14 @@ OPENMM_EXPORT double pHDvdl(double x, double pH, double refPka, double temperatu
                             const std::array<double, 10>& dwp);
 
 /**
- * Generate all homogeneous polynomial monomials of total degree pow in numVars variables,
- * ordered identically to gromacs-constantph calcPowerComponents.
+ * Generate all homogeneous polynomial monomials of total degree pow in numVars variables
+ * in reverse-lexicographic order.
  */
 OPENMM_EXPORT std::vector<double> calcPowerComponents(const double* lambdas, int numVars, int pow);
 
 /**
  * Generate integrated polynomial monomials of total degree pow in numVars variables
- * with respect to variable intLambda (or minus the sum over 0..numVars-1 if intLambda == numVars),
- * matching gromacs-constantph calcIntPowerComponents.
+ * with respect to variable intLambda (or minus the sum over 0..numVars-1 if intLambda == numVars).
  */
 OPENMM_EXPORT std::vector<double> calcIntPowerComponents(const double* lambdas, int numVars, int pow, int intLambda);
 

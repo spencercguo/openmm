@@ -7,8 +7,8 @@
  * This is part of the OpenMM molecular simulation toolkit.                   *
  * See https://openmm.org/development.                                        *
  *                                                                            *
- * Portions copyright (c) 2026 Stanford University and the Authors.           *
- * Authors:                                                                   *
+ * Portions copyright (c) 2026 Spencer Guo and the Authors.                   *
+ * Authors: Spencer Guo                                                       *
  * Contributors:                                                              *
  *                                                                            *
  * Permission is hereby granted, free of charge, to any person obtaining a    *
@@ -39,17 +39,20 @@
 namespace OpenMM {
 
 /**
- * This class implements scalable constant-pH molecular dynamics using extended
+ * This class implements continuous constant-pH molecular dynamics using extended
  * Lagrangian lambda dynamics (Aho et al., J. Chem. Theory Comput. 2022).
  *
- * Each titratable site or proton buffer is associated with one or more
- * continuous alchemical coordinates (lambdas) whose dynamics are coupled to the
- * electrostatic potential computed by NonbondedForce.  Chemical species are
- * defined via addGroupType() and setGroupTypeStateParameters(), and concrete
- * molecular instances are registered via addSite().  Any 1-4 Coulomb
- * exceptions involving titratable atoms should be registered with
- * addScaled14Exception() so their charge products are updated dynamically as
- * lambda evolves.
+ * Each titratable site or charge-neutralizing proton buffer is associated with
+ * one or more continuous alchemical coordinates (lambdas) whose dynamics couple
+ * to the electrostatic potential computed by NonbondedForce.  Define chemical
+ * species with addGroupType() and setGroupTypeStateParameters(), and register
+ * concrete molecular instances with addSite().  Register any 1-4 Coulomb
+ * exceptions involving titratable atoms with addScaled14Exception() so their
+ * charge products update dynamically as lambda evolves.
+ *
+ * After modifying force parameters on an existing Context, call
+ * updateParametersInContext() to apply the changes without reinitializing the
+ * Context.
  */
 
 class OPENMM_EXPORT ConstantPHForce : public Force {
@@ -379,7 +382,7 @@ public:
     void updateParametersInContext(Context& context);
     /**
      * Compute the 10 double-well potential parameters [s, f, e1, e10, st, m, a, b, k, d]
-     * for a given barrier height (in kJ/mol), matching gromacs-constantph init_lambda_dwp.
+     * for a given barrier height (in kJ/mol).
      *
      * @param barrier    the target double-well barrier height (in kJ/mol)
      * @return a vector of 10 double-well potential parameters
